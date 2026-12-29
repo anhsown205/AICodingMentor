@@ -108,6 +108,7 @@ class DatabaseManager:
                     status TEXT NOT NULL,
                     chunk_count INTEGER NOT NULL DEFAULT 0,
                     error_message TEXT,
+                    project_name TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -116,6 +117,9 @@ class DatabaseManager:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(debug_sessions)")}
             if "client_id" not in columns:
                 conn.execute("ALTER TABLE debug_sessions ADD COLUMN client_id TEXT NOT NULL DEFAULT ''")
+            doc_columns = {row[1] for row in conn.execute("PRAGMA table_info(rag_documents)")}
+            if "project_name" not in doc_columns:
+                conn.execute("ALTER TABLE rag_documents ADD COLUMN project_name TEXT")
             conn.commit()
 
     def _pg_conn(self):
@@ -469,8 +473,8 @@ class DatabaseManager:
                 with conn.cursor() as cur:
                     cur.execute(
                         '''
-                        INSERT INTO rag_documents (document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        INSERT INTO rag_documents (document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ''',
                         (
                             doc["document_id"],
@@ -483,6 +487,7 @@ class DatabaseManager:
                             doc["status"],
                             doc["chunk_count"],
                             doc["error_message"],
+                            doc.get("project_name"),
                             now,
                             now,
                         ),
@@ -492,8 +497,8 @@ class DatabaseManager:
             with self._sq_conn() as conn:
                 conn.execute(
                     '''
-                    INSERT INTO rag_documents (document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO rag_documents (document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ''',
                     (
                         doc["document_id"],
@@ -506,6 +511,7 @@ class DatabaseManager:
                         doc["status"],
                         doc["chunk_count"],
                         doc["error_message"],
+                        doc.get("project_name"),
                         now,
                         now,
                     ),
@@ -566,7 +572,7 @@ class DatabaseManager:
             with self._pg_conn() as conn:
                 with conn.cursor() as cur:
                     cur.execute(
-                        "SELECT document_id::text, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at FROM rag_documents WHERE document_id = %s",
+                        "SELECT document_id::text, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE document_id = %s",
                         (document_id,),
                     )
                     row = cur.fetchone()
@@ -577,24 +583,35 @@ class DatabaseManager:
             return row
         with self._sq_conn() as conn:
             cur = conn.execute(
-                "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at FROM rag_documents WHERE document_id = ?",
+                "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE document_id = ?",
                 (document_id,),
             )
             row = cur.fetchone()
             return dict(row) if row else None
 
-    def list_rag_documents(self, *, scope: str, user_id: str | None = None) -> list[dict[str, Any]]:
+    def list_rag_documents(
+        self,
+        *,
+        scope: str,
+        user_id: str | None = None,
+        project_name: str | None = None,
+    ) -> list[dict[str, Any]]:
         if self.backend_type == "postgresql":
             with self._pg_conn() as conn:
                 with conn.cursor() as cur:
-                    if scope == "USER":
+                    if scope == "USER" and project_name:
                         cur.execute(
-                            "SELECT document_id::text, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at FROM rag_documents WHERE scope = 'USER' AND user_id = %s ORDER BY created_at DESC",
+                            "SELECT document_id::text, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE scope = 'USER' AND user_id = %s AND project_name = %s ORDER BY created_at DESC",
+                            (user_id, project_name),
+                        )
+                    elif scope == "USER":
+                        cur.execute(
+                            "SELECT document_id::text, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE scope = 'USER' AND user_id = %s ORDER BY created_at DESC",
                             (user_id,),
                         )
                     else:
                         cur.execute(
-                            "SELECT document_id::text, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at FROM rag_documents WHERE scope = 'GLOBAL' ORDER BY created_at DESC"
+                            "SELECT document_id::text, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE scope = 'GLOBAL' ORDER BY created_at DESC"
                         )
                     rows = cur.fetchall()
             for r in rows:
@@ -602,14 +619,19 @@ class DatabaseManager:
                 r["updated_at"] = r["updated_at"].isoformat()
             return rows
         with self._sq_conn() as conn:
-            if scope == "USER":
+            if scope == "USER" and project_name:
                 cur = conn.execute(
-                    "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at FROM rag_documents WHERE scope = 'USER' AND user_id = ? ORDER BY created_at DESC",
+                    "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE scope = 'USER' AND user_id = ? AND project_name = ? ORDER BY created_at DESC",
+                    (user_id, project_name),
+                )
+            elif scope == "USER":
+                cur = conn.execute(
+                    "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE scope = 'USER' AND user_id = ? ORDER BY created_at DESC",
                     (user_id,),
                 )
             else:
                 cur = conn.execute(
-                    "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, created_at, updated_at FROM rag_documents WHERE scope = 'GLOBAL' ORDER BY created_at DESC"
+                    "SELECT document_id, scope, user_id, file_name, file_type, file_size_bytes, storage_path, status, chunk_count, error_message, project_name, created_at, updated_at FROM rag_documents WHERE scope = 'GLOBAL' ORDER BY created_at DESC"
                 )
             return [dict(r) for r in cur.fetchall()]
 

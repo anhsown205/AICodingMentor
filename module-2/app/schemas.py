@@ -259,5 +259,6 @@ class DocumentItemResponse(BaseModel):
     status: Literal["PROCESSING", "SUCCESS", "FAILED"]
     chunk_count: int = 0
     error_message: str | None = None
+    project_name: str | None = None
     created_at: str
     updated_at: str

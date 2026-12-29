@@ -70,10 +70,12 @@ CREATE TABLE IF NOT EXISTS rag_documents (
     status VARCHAR(20) NOT NULL CHECK (status IN ('PROCESSING', 'SUCCESS', 'FAILED')),
     chunk_count INT NOT NULL DEFAULT 0,
     error_message TEXT,
+    project_name VARCHAR(150),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE rag_documents ADD COLUMN IF NOT EXISTS project_name VARCHAR(150);
 ALTER TABLE rag_documents DROP CONSTRAINT IF EXISTS rag_documents_file_type_check;
 ALTER TABLE rag_documents ADD CONSTRAINT rag_documents_file_type_check CHECK (file_type IN ('pdf', 'docx', 'txt', 'md'));
 

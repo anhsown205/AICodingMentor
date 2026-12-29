@@ -507,13 +507,18 @@ export class MentorApiClient {
     }
   }
 
-  public async listDocuments(signal?: AbortSignal): Promise<DocumentListResponse> {
+  public async listDocuments(
+    signal?: AbortSignal,
+    projectName?: string | null
+  ): Promise<DocumentListResponse> {
     if (this.isMockMode()) {
       return this.mockService.listDocuments();
     }
 
     const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
-    const endpoint = `${baseUrl}/api/v1/documents`;
+    const cleanedProject = (projectName || '').trim();
+    const query = cleanedProject ? `?project_name=${encodeURIComponent(cleanedProject)}` : '';
+    const endpoint = `${baseUrl}/api/v1/documents${query}`;
     const response = await this.fetchWithTimeoutAndAbort(
       endpoint,
       {
@@ -551,7 +556,8 @@ export class MentorApiClient {
   public async uploadDocument(
     fileName: string,
     content: Uint8Array,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    projectName?: string | null
   ): Promise<UserDocumentItem> {
     if (this.isMockMode()) {
       try {
@@ -570,7 +576,7 @@ export class MentorApiClient {
     const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
     const endpoint = `${baseUrl}/api/v1/documents`;
     const boundary = `----AIMentorBoundary${Date.now().toString(16)}`;
-    const body = this.buildMultipartBody(boundary, fileName, content);
+    const body = this.buildMultipartBody(boundary, fileName, content, projectName);
     const headers = this.buildHeaders(false);
     headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;
 
@@ -631,7 +637,8 @@ export class MentorApiClient {
   private buildMultipartBody(
     boundary: string,
     fileName: string,
-    content: Uint8Array
+    content: Uint8Array,
+    projectName?: string | null
   ): Buffer {
     const cleanName = fileName.replace(/[\r\n"]/g, '_');
     const ext = cleanName.split('.').pop()?.toLowerCase() ?? '';
@@ -642,6 +649,18 @@ export class MentorApiClient {
       txt: 'text/plain',
     };
     const mime = mimeByExt[ext] ?? 'application/octet-stream';
+    const parts: Buffer[] = [];
+    const cleanedProject = (projectName || '').trim();
+    if (cleanedProject) {
+      parts.push(
+        Buffer.from(
+          `--${boundary}\r\n` +
+            `Content-Disposition: form-data; name="project_name"\r\n\r\n` +
+            `${cleanedProject}\r\n`,
+          'utf8'
+        )
+      );
+    }
     const header = Buffer.from(
       `--${boundary}\r\n` +
         `Content-Disposition: form-data; name="file"; filename="${cleanName}"\r\n` +
@@ -649,7 +668,8 @@ export class MentorApiClient {
       'utf8'
     );
     const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
-    return Buffer.concat([header, Buffer.from(content), footer]);
+    parts.push(header, Buffer.from(content), footer);
+    return Buffer.concat(parts);
   }
 
   private normalizeDocumentItem(item: Record<string, unknown>): UserDocumentItem {
@@ -669,6 +689,7 @@ export class MentorApiClient {
       status,
       chunk_count: Number(item.chunk_count ?? 0),
       error_message: typeof item.error_message === 'string' ? item.error_message : null,
+      project_name: typeof item.project_name === 'string' ? item.project_name : null,
       created_at: String(item.created_at ?? ''),
       updated_at: String(item.updated_at ?? ''),
     };

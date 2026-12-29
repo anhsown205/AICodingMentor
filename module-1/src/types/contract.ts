@@ -117,6 +117,7 @@ export interface UserDocumentItem {
   status: 'PROCESSING' | 'SUCCESS' | 'FAILED';
   chunk_count: number;
   error_message: string | null;
+  project_name?: string | null;
   created_at: string;
   updated_at: string;
 }

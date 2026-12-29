@@ -128,9 +128,11 @@ async def ingest_document(
     user_id: str | None,
     file: UploadFile,
     request_id: str,
+    project_name: str | None = None,
 ) -> dict:
     document_id = str(uuid.uuid4())
     file_name, file_type, size_bytes, file_path = await _validate_and_save_file(file, document_id)
+    cleaned_project = (project_name or "").strip()[:150] or None
 
     db.insert_rag_document(
         {
@@ -144,6 +146,7 @@ async def ingest_document(
             "status": "PROCESSING",
             "chunk_count": 0,
             "error_message": None,
+            "project_name": cleaned_project if scope == "USER" else None,
         }
     )
 

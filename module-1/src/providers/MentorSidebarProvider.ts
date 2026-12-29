@@ -145,6 +145,10 @@ type WebviewIncomingMessage =
   | { command?: 'setAnalysisMode'; type?: 'setAnalysisMode'; analysisMode: AnalysisMode }
   | { command?: 'listDocuments'; type?: 'listDocuments' }
   | { command?: 'uploadDocument'; type?: 'uploadDocument' }
+  | { command?: 'syncWorkspaceDocs'; type?: 'syncWorkspaceDocs' }
+  | { command?: 'setDocsProjectFilter'; type?: 'setDocsProjectFilter'; projectOnly: boolean }
+  | { command?: 'runSpecComplianceAudit'; type?: 'runSpecComplianceAudit' }
+  | { command?: 'savePlaybook'; type?: 'savePlaybook'; messageId: string }
   | { command?: 'toggleDocumentSelection'; type?: 'toggleDocumentSelection'; documentId: string }
   | { command?: 'deleteDocument'; type?: 'deleteDocument'; documentId: string }
   | { command?: 'toggleAttachCapturedTerminal'; type?: 'toggleAttachCapturedTerminal'; attach?: boolean }
@@ -180,6 +184,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
   private selectedDocumentIds = new Set<string>();
   private docsLoading = false;
   private docsError: string | null = null;
+  private docsProjectOnly = false;
   private attachCapturedTerminal: boolean;
 
   constructor(
@@ -528,6 +533,29 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         case 'uploadDocument':
           await this.handleUploadDocument();
           break;
+
+        case 'syncWorkspaceDocs':
+          await this.handleSyncWorkspaceDocs();
+          break;
+
+        case 'setDocsProjectFilter': {
+          const projectOnly = Boolean((msg as { projectOnly?: boolean }).projectOnly);
+          this.docsProjectOnly = projectOnly;
+          await this.handleListDocuments();
+          break;
+        }
+
+        case 'runSpecComplianceAudit':
+          await this.handleSpecComplianceAudit();
+          break;
+
+        case 'savePlaybook': {
+          const messageId = (msg as { messageId?: string }).messageId;
+          if (messageId) {
+            await this.handleSavePlaybook(messageId);
+          }
+          break;
+        }
 
         case 'toggleDocumentSelection':
           if ('documentId' in msg && typeof msg.documentId === 'string') {
@@ -1537,6 +1565,10 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private getCurrentProjectName(): string | null {
+    return vscode.workspace.workspaceFolders?.[0]?.name?.trim() || null;
+  }
+
   private async handleListDocuments(silent: boolean = false): Promise<void> {
     if (!silent) {
       this.docsLoading = true;
@@ -1544,7 +1576,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       this.postDocsUpdate();
     }
     try {
-      const res = await this.apiClient.listDocuments();
+      const projectFilter = this.docsProjectOnly ? this.getCurrentProjectName() : null;
+      const res = await this.apiClient.listDocuments(undefined, projectFilter);
       this.userDocs = Array.isArray(res.documents) ? res.documents : [];
       const validReadyIds = new Set(
         this.userDocs
@@ -1596,7 +1629,12 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         fileUri.fsPath.split(/[\\/]/).pop() ||
         fileUri.path.split('/').pop() ||
         'document';
-      const uploaded = await this.apiClient.uploadDocument(fileName, rawBytes);
+      const uploaded = await this.apiClient.uploadDocument(
+        fileName,
+        rawBytes,
+        undefined,
+        this.getCurrentProjectName()
+      );
       this.userDocs = [
         uploaded,
         ...this.userDocs.filter((d) => d.document_id !== uploaded.document_id),
@@ -1637,6 +1675,172 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private async handleSyncWorkspaceDocs(): Promise<void> {
+    if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
+      this.docsError = 'Chưa mở thư mục Workspace để đồng bộ tài liệu.';
+      this.postDocsUpdate();
+      return;
+    }
+    this.docsLoading = true;
+    this.docsError = null;
+    this.postDocsUpdate();
+
+    try {
+      const projectName = this.getCurrentProjectName();
+      const found = await vscode.workspace.findFiles(
+        '**/*.{md,txt,pdf,docx}',
+        '**/{node_modules,.venv,venv,.git,dist,out,build,__pycache__,target,.data}/**',
+        15
+      );
+      const existingByKey = new Set(
+        this.userDocs.map((d) => `${d.file_name.toLowerCase()}:${d.file_size_bytes}`)
+      );
+
+      let uploadedCount = 0;
+      let skippedCount = 0;
+      for (const uri of found) {
+        try {
+          const rawBytes = await vscode.workspace.fs.readFile(uri);
+          if (rawBytes.byteLength === 0 || rawBytes.byteLength > 10 * 1024 * 1024) {
+            skippedCount++;
+            continue;
+          }
+          const fileName =
+            uri.fsPath.split(/[\\/]/).pop() || uri.path.split('/').pop() || 'document.md';
+          const key = `${fileName.toLowerCase()}:${rawBytes.byteLength}`;
+          if (existingByKey.has(key)) {
+            skippedCount++;
+            continue;
+          }
+          const doc = await this.apiClient.uploadDocument(
+            fileName,
+            rawBytes,
+            undefined,
+            projectName
+          );
+          if (doc.status === 'SUCCESS') {
+            uploadedCount++;
+            existingByKey.add(key);
+            this.selectedDocumentIds.add(doc.document_id);
+          }
+        } catch {
+          skippedCount++;
+        }
+      }
+
+      await this.handleListDocuments(true);
+      if (uploadedCount > 0) {
+        this.analysisMode = 'BUSINESS_DOCS';
+      }
+      void vscode.window.showInformationMessage(
+        `Đồng bộ Workspace hoàn tất: đã nạp ${uploadedCount} tài liệu mới, bỏ qua ${skippedCount} tệp đã có/không hợp lệ.`
+      );
+    } catch (err) {
+      this.docsError =
+        err instanceof Error ? err.message : 'Đồng bộ tài liệu Workspace thất bại.';
+    } finally {
+      this.docsLoading = false;
+      this.postDocsUpdate();
+      this.syncFullState();
+    }
+  }
+
+  private async handleSavePlaybook(messageId: string): Promise<void> {
+    const matched = this.messages.find(
+      (m): m is AssistantChatMessage => m.role === 'assistant' && m.id === messageId
+    );
+    if (!matched) {
+      return;
+    }
+
+    const fileBase = (matched.fileContext?.relative_path || 'debug')
+      .replace(/[^A-Za-z0-9_.-]+/g, '_')
+      .slice(0, 40);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const fileName = `playbook_${fileBase}_${stamp}.md`;
+    const rca = matched.rootCauseAnalysis;
+    const lines: string[] = [
+      `# Kinh nghiệm sửa lỗi: ${matched.fileContext?.relative_path || 'Workspace'}`,
+      `- Thời gian: ${new Date().toLocaleString()}`,
+      `- Dự án: ${this.getCurrentProjectName() || 'Chung'}`,
+      `- Cấp độ: ${matched.level}`,
+      '',
+    ];
+    if (rca?.crash_site) {
+      lines.push(
+        `## Crash Site`,
+        `- Vị trí: \`${rca.crash_site.relative_path}:${rca.crash_site.start_line}\``,
+        rca.crash_site.summary ? `- Mô tả: ${rca.crash_site.summary}` : '',
+        ''
+      );
+    }
+    if (rca?.root_cause) {
+      lines.push(
+        `## Root Cause`,
+        `- Vị trí: \`${rca.root_cause.relative_path}:${rca.root_cause.start_line}\``,
+        rca.root_cause.summary ? `- Nguyên nhân: ${rca.root_cause.summary}` : '',
+        ''
+      );
+    }
+    if (rca?.data_flow_trace && rca.data_flow_trace.length > 0) {
+      lines.push('## Data-Flow Trace', ...rca.data_flow_trace.map((s) => `- ${s}`), '');
+    }
+    lines.push('## Phân tích & Bài học', matched.answer, '');
+    if (matched.suggestedFixes && matched.suggestedFixes.length > 0) {
+      lines.push('## Bản sửa tham khảo');
+      for (const fix of matched.suggestedFixes) {
+        lines.push(
+          `### ${fix.relative_path} (dòng ${fix.start_line}–${fix.end_line})`,
+          fix.summary ? fix.summary : '',
+          '```',
+          fix.code,
+          '```',
+          ''
+        );
+      }
+    } else if (matched.suggestedCode) {
+      lines.push('## Bản sửa tham khảo', '```', matched.suggestedCode, '```', '');
+    }
+
+    try {
+      const contentBytes = Buffer.from(lines.join('\n'), 'utf8');
+      const uploaded = await this.apiClient.uploadDocument(
+        fileName,
+        contentBytes,
+        undefined,
+        this.getCurrentProjectName()
+      );
+      this.userDocs = [
+        uploaded,
+        ...this.userDocs.filter((d) => d.document_id !== uploaded.document_id),
+      ];
+      this.postDocsUpdate();
+      this.syncFullState();
+      void vscode.window.showInformationMessage(
+        `Đã lưu bài học "${fileName}" vào kho Tài liệu cá nhân (${uploaded.chunk_count} chunks).`
+      );
+    } catch (err) {
+      void vscode.window.showErrorMessage(
+        err instanceof Error ? err.message : 'Không thể lưu bài học vào kho RAG cá nhân.'
+      );
+    }
+  }
+
+  private async handleSpecComplianceAudit(): Promise<void> {
+    const readyDocs = this.userDocs.filter((d) => d.status === 'SUCCESS');
+    if (readyDocs.length === 0) {
+      this.docsError = 'Cần ít nhất 1 tài liệu RAG hợp lệ để quét tuân thủ Spec.';
+      this.postDocsUpdate();
+      return;
+    }
+    this.analysisMode = 'BUSINESS_DOCS';
+    this.postDocsUpdate();
+    const auditPrompt =
+      'Hãy đối chiếu toàn bộ mã nguồn hiện tại với tất cả các quy tắc nghiệp vụ trong tài liệu cá nhân đã chọn (Spec Compliance Audit). ' +
+      'Liệt kê rõ từng quy tắc theo dạng checklist ✅ Đạt hoặc ❌ Vi phạm (kèm số dòng cụ thể và lý do), sau đó đề xuất bản sửa đầy đủ trong suggested_fixes cho mọi quy tắc bị vi phạm hoặc còn thiếu.';
+    await this.handleSendMessage(auditPrompt, 'SOLUTION');
+  }
+
   private postDocsUpdate(): void {
     if (!this.view) {
       return;
@@ -1647,6 +1851,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         documents: this.userDocs,
         selectedIds: Array.from(this.selectedDocumentIds),
         analysisMode: this.analysisMode,
+        projectName: this.getCurrentProjectName(),
+        projectOnly: this.docsProjectOnly,
         loading: this.docsLoading,
         error: this.docsError,
       },
@@ -2783,9 +2989,15 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         <span class="history-title">Tài liệu cá nhân (Business RAG)</span>
         <div class="header-actions">
           <button id="docsUploadBtn" type="button" class="btn-secondary">+ Tải lên</button>
+          <button id="docsSyncBtn" type="button" class="btn-secondary" title="Tự quét & nạp tài liệu .md/.txt/.pdf/.docx trong Workspace">Đồng bộ WS</button>
+          <button id="docsAuditBtn" type="button" class="btn-secondary" title="Đối chiếu toàn bộ file code hiện tại với tài liệu Spec đã chọn">Quét Spec</button>
           <button id="docsRefreshBtn" type="button" class="btn-secondary">Làm mới</button>
           <button id="docsCloseBtn" type="button" class="btn-secondary">Đóng</button>
         </div>
+      </div>
+      <div class="docs-mode-bar" role="group" aria-label="Lọc theo dự án">
+        <button id="docsFilterAllBtn" type="button" class="mode-btn active" data-project-filter="all">Tất cả dự án</button>
+        <button id="docsFilterProjectBtn" type="button" class="mode-btn" data-project-filter="current">Chỉ dự án này</button>
       </div>
       <div class="docs-mode-bar" role="group" aria-label="Chế độ phân tích tài liệu">
         <button type="button" class="mode-btn active" data-mode="AUTO">Tự động</button>
@@ -2858,6 +3070,10 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       const docsContent = document.getElementById('docsContent');
       const docsModeHint = document.getElementById('docsModeHint');
       const docsUploadBtn = document.getElementById('docsUploadBtn');
+      const docsSyncBtn = document.getElementById('docsSyncBtn');
+      const docsAuditBtn = document.getElementById('docsAuditBtn');
+      const docsFilterAllBtn = document.getElementById('docsFilterAllBtn');
+      const docsFilterProjectBtn = document.getElementById('docsFilterProjectBtn');
       const docsRefreshBtn = document.getElementById('docsRefreshBtn');
       const docsCloseBtn = document.getElementById('docsCloseBtn');
       const docsModeButtons = Array.from(document.querySelectorAll('.mode-btn'));
@@ -2906,6 +3122,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         documents: [],
         selectedIds: [],
         analysisMode: 'AUTO',
+        projectName: null,
+        projectOnly: false,
         loading: false,
         error: null
       };
@@ -3141,6 +3359,20 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           btn.disabled = state.isLoading;
         }
         docsModeHint.textContent = MODE_HINTS[currentMode] || MODE_HINTS.AUTO;
+        if (docsFilterAllBtn && docsFilterProjectBtn) {
+          docsFilterAllBtn.classList.toggle('active', !docsState.projectOnly);
+          docsFilterProjectBtn.classList.toggle('active', Boolean(docsState.projectOnly));
+          docsFilterProjectBtn.textContent = docsState.projectName
+            ? 'Dự án: ' + docsState.projectName
+            : 'Chỉ dự án này';
+          docsFilterProjectBtn.disabled = !docsState.projectName;
+        }
+        if (docsAuditBtn) {
+          docsAuditBtn.disabled = state.isLoading || readyCount === 0;
+        }
+        if (docsSyncBtn) {
+          docsSyncBtn.disabled = docsState.loading;
+        }
 
         if (!docsOpen) {
           return;
@@ -3412,6 +3644,13 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                   '</details>';
               }
 
+              if (msg.level === 'DETAILED_EXPLANATION' || msg.level === 'SOLUTION') {
+                specialBlocks +=
+                  '<div class="msg-actions">' +
+                    '<button type="button" class="copy-btn" data-action="save-playbook" data-message-id="' + escapeHtml(msg.id) + '" title="Lưu tóm tắt lỗi & cách sửa này vào kho Tài liệu cá nhân">Lưu bài học vào RAG</button>' +
+                  '</div>';
+              }
+
               if (isLastMessage && !state.isLoading) {
                 if (msg.level === 'BASIC_HINT') {
                   specialBlocks +=
@@ -3626,6 +3865,36 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       docsUploadBtn.addEventListener('click', function () {
         vscode.postMessage({ command: 'uploadDocument' });
       });
+
+      if (docsSyncBtn) {
+        docsSyncBtn.addEventListener('click', function () {
+          vscode.postMessage({ command: 'syncWorkspaceDocs' });
+        });
+      }
+
+      if (docsAuditBtn) {
+        docsAuditBtn.addEventListener('click', function () {
+          docsOpen = false;
+          renderDocsPanel();
+          vscode.postMessage({ command: 'runSpecComplianceAudit' });
+        });
+      }
+
+      if (docsFilterAllBtn) {
+        docsFilterAllBtn.addEventListener('click', function () {
+          docsState.projectOnly = false;
+          renderDocsPanel();
+          vscode.postMessage({ command: 'setDocsProjectFilter', projectOnly: false });
+        });
+      }
+
+      if (docsFilterProjectBtn) {
+        docsFilterProjectBtn.addEventListener('click', function () {
+          docsState.projectOnly = true;
+          renderDocsPanel();
+          vscode.postMessage({ command: 'setDocsProjectFilter', projectOnly: true });
+        });
+      }
 
       docsRefreshBtn.addEventListener('click', function () {
         vscode.postMessage({ command: 'listDocuments' });
@@ -3891,6 +4160,19 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           });
           if (matched && Array.isArray(matched.suggestedFixes) && matched.suggestedFixes.length > 0) {
             vscode.postMessage({ command: 'applyAllFileFixes', fixes: matched.suggestedFixes });
+          }
+          return;
+        }
+
+        const savePlaybookBtn = target.closest('[data-action="save-playbook"]');
+        if (savePlaybookBtn) {
+          const messageId = savePlaybookBtn.getAttribute('data-message-id') || '';
+          if (messageId) {
+            savePlaybookBtn.textContent = 'Đang lưu...';
+            vscode.postMessage({ command: 'savePlaybook', messageId: messageId });
+            setTimeout(function () {
+              savePlaybookBtn.textContent = 'Đã lưu bài học';
+            }, 900);
           }
           return;
         }
