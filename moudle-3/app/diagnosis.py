@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import re
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -16,6 +17,7 @@ from app.ai import (
     AIServiceError,
     FixDraft,
     HintDraft,
+    configured_llm,
     configured_timeout,
     request_guidance,
 )
@@ -43,11 +45,26 @@ NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_lengt
 logger = logging.getLogger(__name__)
 
 
+def _strip_duplicate_step_heading(content: str, title: str) -> str:
+    cleaned = content.strip()
+    pattern = re.compile(
+        rf"^(?:\d+\.\s*)?{re.escape(title)}\s*[:.\-–—]?\s*(?:\r?\n|$)",
+        re.IGNORECASE,
+    )
+    return pattern.sub("", cleaned, count=1).strip() or cleaned
+
+
 def _format_timeout_message(timeout: float) -> str:
     return f"AI Engine vượt ngân sách xử lý {timeout:g} giây."
 
 
-def _estimate_num_predict(level: HintLevel, source_code: str) -> int:
+def _estimate_num_predict(level: HintLevel, source_code: str, *, is_ollama: bool = False) -> int:
+    if is_ollama:
+        if level == "Level 1":
+            return 320
+        if level == "Level 2":
+            return 480
+        return max(900, min(2048, 600 + len(source_code) // 2))
     if level == "Level 1":
         return 400
     if level == "Level 2":
@@ -556,7 +573,11 @@ async def diagnose(
                     violations.append("suggested_code phải parse được theo ngôn ngữ của source.")
             return violations
 
-        num_predict = _estimate_num_predict(level, source_code)
+        try:
+            is_ollama = configured_llm().provider == "ollama"
+        except AIServiceError:
+            is_ollama = False
+        num_predict = _estimate_num_predict(level, source_code, is_ollama=is_ollama)
         remaining = timeout - (time.monotonic() - started)
         if on_stage is not None:
             await on_stage("llm_generation", {"hint_level": level, "num_predict": num_predict})
@@ -619,7 +640,7 @@ async def diagnose(
                 warnings.append("Đã bỏ đề xuất code không hợp lệ cú pháp.")
 
     answer = "\n\n".join(
-        f"{number}. {step.title}\n{content.strip()}"
+        f"{number}. {step.title}\n{_strip_duplicate_step_heading(content, step.title)}"
         for number, (step, content) in enumerate(
             zip(level_policy.steps, draft.steps, strict=True),
             start=1,

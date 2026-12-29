@@ -7,6 +7,7 @@ import {
 } from '../services/apiClient';
 import { ContextCollector } from '../services/contextCollector';
 import { SuggestedCodeContentProvider } from '../services/diffProvider';
+import { saveLlmConfigToEnvFiles } from '../services/envFileWriter';
 import { EditorHighlightManager } from '../services/highlightManager';
 import { sanitizeTerminalLog, splitMessageAndTerminalLog } from '../services/sanitizer';
 import { TerminalCaptureService } from '../services/terminalCapture';
@@ -18,6 +19,8 @@ import {
   CodeLocation,
   ContextPreview,
   FileContext,
+  LlmConfigState,
+  LlmConfigUpdatePayload,
   PedagogicalLevel,
   ReferenceItem,
   RelatedCodeContext,
@@ -151,6 +154,9 @@ type WebviewIncomingMessage =
   | { command?: 'savePlaybook'; type?: 'savePlaybook'; messageId: string }
   | { command?: 'toggleDocumentSelection'; type?: 'toggleDocumentSelection'; documentId: string }
   | { command?: 'deleteDocument'; type?: 'deleteDocument'; documentId: string }
+  | { command?: 'getLlmConfig'; type?: 'getLlmConfig' }
+  | { command?: 'saveLlmConfig'; type?: 'saveLlmConfig'; config: LlmConfigUpdatePayload }
+  | { command?: 'openProviderGuideUrl'; type?: 'openProviderGuideUrl'; url: string }
   | { command?: 'toggleAttachCapturedTerminal'; type?: 'toggleAttachCapturedTerminal'; attach?: boolean }
   | { command?: 'dismissCapturedTerminal'; type?: 'dismissCapturedTerminal' };
 
@@ -197,7 +203,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     }),
     private readonly onRequestSwitchToBackend?: () => Promise<void>,
     private readonly terminalCapture?: TerminalCaptureService,
-    private readonly highlightManager?: EditorHighlightManager
+    private readonly highlightManager?: EditorHighlightManager,
+    private readonly extensionPath?: string
   ) {
     const initialInclude = Boolean(
       this.getRuntimeSettings().includeTerminalByDefault
@@ -553,6 +560,32 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           const messageId = (msg as { messageId?: string }).messageId;
           if (messageId) {
             await this.handleSavePlaybook(messageId);
+          }
+          break;
+        }
+
+        case 'getLlmConfig':
+          await this.handleGetLlmConfig();
+          break;
+
+        case 'saveLlmConfig': {
+          const cfg = (msg as { config?: LlmConfigUpdatePayload }).config;
+          if (cfg) {
+            await this.handleSaveLlmConfig(cfg);
+          }
+          break;
+        }
+
+        case 'openProviderGuideUrl': {
+          const rawUrl = (msg as { url?: string }).url || '';
+          const allowedUrls = new Set([
+            'https://aistudio.google.com/apikey',
+            'https://console.groq.com/keys',
+            'https://openrouter.ai/keys',
+            'https://ollama.com/download',
+          ]);
+          if (allowedUrls.has(rawUrl)) {
+            await vscode.env.openExternal(vscode.Uri.parse(rawUrl));
           }
           break;
         }
@@ -1151,11 +1184,39 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       new vscode.Position(0, 0),
       doc.lineAt(Math.max(0, doc.lineCount - 1)).range.end
     );
+    const originalLines = doc.getText().split(/\r?\n/);
     const safeStart = Math.max(1, Math.min(doc.lineCount, startLine));
-    const safeEnd = Math.max(safeStart, Math.min(doc.lineCount, endLine));
-    const targetSpan = safeEnd - safeStart + 1;
-    const fixLineCount = fixCode.split(/\r?\n/).length;
+    let safeEnd = Math.max(safeStart, Math.min(doc.lineCount, endLine));
+    const fixLines = fixCode.split(/\r?\n/);
+    const fixLineCount = fixLines.length;
 
+    // If root_cause pointed to a single line (e.g. `def get_rate():` at line 1)
+    // but fixCode is a full function/file, expand safeEnd to cover the matching block.
+    if (safeEnd === safeStart && fixLineCount > 1) {
+      const startLineText = originalLines[safeStart - 1] ?? '';
+      const baseIndent = startLineText.length - startLineText.trimStart().length;
+      if (safeStart === 1 && fixLineCount >= doc.lineCount) {
+        safeEnd = doc.lineCount;
+      } else {
+        let cursor = safeStart;
+        while (cursor < doc.lineCount) {
+          const nextLine = originalLines[cursor];
+          if (nextLine.trim() === '') {
+            cursor++;
+            continue;
+          }
+          const nextIndent = nextLine.length - nextLine.trimStart().length;
+          if (nextIndent > baseIndent) {
+            cursor++;
+          } else {
+            break;
+          }
+        }
+        safeEnd = Math.max(safeEnd, cursor);
+      }
+    }
+
+    const targetSpan = safeEnd - safeStart + 1;
     const isFullFileFix =
       (safeStart === 1 && safeEnd >= doc.lineCount) ||
       (targetSpan < doc.lineCount * 0.5 && fixLineCount >= doc.lineCount * 0.8);
@@ -1168,7 +1229,6 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       };
     }
 
-    const originalLines = doc.getText().split(/\r?\n/);
     const before = originalLines.slice(0, safeStart - 1);
     const after = originalLines.slice(safeEnd);
     const mergedText = [...before, fixCode, ...after].join('\n');
@@ -1436,11 +1496,38 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
   private async resolveWorkspaceUri(
     relativePath: string
   ): Promise<vscode.Uri | undefined> {
+    const clean = relativePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!clean) {
+      return undefined;
+    }
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      if (vscode.Uri.joinPath && vscode.workspace.fs?.stat) {
+        const candidate = vscode.Uri.joinPath(folder.uri, ...clean.split('/'));
+        try {
+          await vscode.workspace.fs.stat(candidate);
+          return candidate;
+        } catch {
+          // continue
+        }
+      }
+    }
     if (!vscode.workspace.findFiles) {
       return undefined;
     }
-    const matches = await vscode.workspace.findFiles(relativePath, undefined, 1);
-    return matches[0];
+    const matches = await vscode.workspace.findFiles(clean, undefined, 1);
+    if (matches[0]) {
+      return matches[0];
+    }
+    const baseName = clean.split('/').pop();
+    if (!baseName) {
+      return undefined;
+    }
+    const fallback = await vscode.workspace.findFiles(
+      `**/${baseName}`,
+      '**/{node_modules,.venv,venv,.git,__pycache__}/**',
+      1
+    );
+    return fallback[0];
   }
 
   private async handleListSessions(
@@ -1839,6 +1926,85 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       'Hãy đối chiếu toàn bộ mã nguồn hiện tại với tất cả các quy tắc nghiệp vụ trong tài liệu cá nhân đã chọn (Spec Compliance Audit). ' +
       'Liệt kê rõ từng quy tắc theo dạng checklist ✅ Đạt hoặc ❌ Vi phạm (kèm số dòng cụ thể và lý do), sau đó đề xuất bản sửa đầy đủ trong suggested_fixes cho mọi quy tắc bị vi phạm hoặc còn thiếu.';
     await this.handleSendMessage(auditPrompt, 'SOLUTION');
+  }
+
+  private async handleGetLlmConfig(): Promise<void> {
+    if (!this.view) {
+      return;
+    }
+    try {
+      const config: LlmConfigState = await this.apiClient.getLlmConfig();
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        config,
+        saving: false,
+        error: null,
+        notice: null,
+      });
+    } catch (err) {
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        config: null,
+        saving: false,
+        error: err instanceof Error ? err.message : 'Không đọc được cấu hình mô hình AI.',
+        notice: null,
+      });
+    }
+  }
+
+  private async handleSaveLlmConfig(payload: LlmConfigUpdatePayload): Promise<void> {
+    if (!this.view) {
+      return;
+    }
+    void this.view.webview.postMessage({
+      type: 'llmConfigUpdate',
+      saving: true,
+      error: null,
+      notice: null,
+    });
+
+    try {
+      const savedEnvPaths = saveLlmConfigToEnvFiles({
+        provider: payload.provider,
+        baseUrl: payload.base_url,
+        model: payload.model,
+        apiKey: payload.api_key,
+        allowRemote: payload.allow_remote,
+        extensionPath: this.extensionPath,
+      });
+
+      const updated = await this.apiClient.updateLlmConfig(payload);
+      await this.refreshHealth();
+
+      const envSummary =
+        savedEnvPaths.length > 0
+          ? `Đã lưu vào ${savedEnvPaths.length} file .env`
+          : 'Đã cập nhật runtime (chưa mở workspace chứa .env)';
+      const statusText =
+        updated.llm_status === 'up'
+          ? 'Kết nối mô hình thành công!'
+          : updated.llm_status === 'auth_error'
+            ? 'Cảnh báo: API Key không hợp lệ (auth_error).'
+            : `Trạng thái mô hình: ${updated.llm_status || 'chưa xác định'}.`;
+
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        config: updated,
+        saving: false,
+        error: updated.llm_status === 'auth_error' ? statusText : null,
+        notice: `${envSummary}. ${statusText}`,
+      });
+      void vscode.window.showInformationMessage(
+        `AI Coding Mentor: ${envSummary} (${updated.model}). ${statusText}`
+      );
+    } catch (err) {
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        saving: false,
+        error: err instanceof Error ? err.message : 'Lưu cấu hình mô hình AI thất bại.',
+        notice: null,
+      });
+    }
   }
 
   private postDocsUpdate(): void {
@@ -2549,6 +2715,76 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       margin-top: 2px;
     }
 
+    .model-form {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 4px 0;
+    }
+
+    .model-field {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .model-field label {
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--vscode-foreground);
+    }
+
+    .model-field input,
+    .model-field select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 5px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.35));
+      background: var(--vscode-input-background);
+      color: var(--vscode-input-foreground);
+      font-size: 12px;
+      font-family: inherit;
+    }
+
+    .model-guide-box {
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(55, 148, 255, 0.08);
+      border: 1px solid rgba(55, 148, 255, 0.28);
+      font-size: 11px;
+      line-height: 1.45;
+      color: var(--vscode-foreground);
+    }
+
+    .model-guide-box ol {
+      margin: 4px 0 6px 16px;
+      padding: 0;
+    }
+
+    .model-guide-link {
+      background: transparent;
+      border: 1px solid rgba(55, 148, 255, 0.5);
+      color: var(--vscode-textLink-foreground, #4daafc);
+      border-radius: 4px;
+      padding: 3px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .model-guide-link:hover {
+      background: rgba(55, 148, 255, 0.16);
+    }
+
+    .model-notice {
+      font-size: 11px;
+      padding: 6px 8px;
+      border-radius: 4px;
+      background: rgba(63, 185, 80, 0.14);
+      border: 1px solid rgba(63, 185, 80, 0.4);
+      color: var(--vscode-testing-iconPassed, #3fb950);
+    }
+
     /* 4. Special Mentor Blocks */
     .suggested-fix {
       margin-top: 4px;
@@ -2963,6 +3199,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         </button>
       </div>
       <div class="header-actions">
+        <button id="modelBtn" type="button" class="btn-secondary" title="Chọn mô hình AI & nhập API Key (tự lưu vào .env)">
+          AI Model
+        </button>
         <button id="docsBtn" type="button" class="btn-secondary" title="Quản lý tài liệu cá nhân / Business Rules (RAG)">
           Tài liệu
         </button>
@@ -2983,6 +3222,54 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     </div>
 
     <section id="contextBar" class="context-bar" aria-live="polite"></section>
+
+    <section id="modelPanel" class="history-panel" hidden>
+      <div class="history-header">
+        <span class="history-title">Cấu hình Mô hình AI &amp; API Key</span>
+        <div class="header-actions">
+          <button id="modelCloseBtn" type="button" class="btn-secondary">Đóng</button>
+        </div>
+      </div>
+      <div class="model-form">
+        <div class="model-field">
+          <label for="modelPresetSelect">1. Chọn nhà cung cấp AI</label>
+          <select id="modelPresetSelect">
+            <option value="gemini">Google Gemini (Free Tier · Khuyên dùng)</option>
+            <option value="groq">Groq (Free Tier · Tốc độ cao)</option>
+            <option value="openrouter">OpenRouter (Các model :free miễn phí)</option>
+            <option value="ollama">Ollama Local (Miễn phí trên máy, không cần key)</option>
+          </select>
+        </div>
+
+        <div id="modelGuideBox" class="model-guide-box"></div>
+
+        <div class="model-field">
+          <label for="modelNameSelect">2. Chọn mô hình có sẵn</label>
+          <select id="modelNameSelect"></select>
+        </div>
+
+        <div class="model-field">
+          <label for="modelCustomInput">Hoặc nhập tên mô hình tùy chỉnh</label>
+          <input id="modelCustomInput" type="text" placeholder="Ví dụ: gemini-3.5-flash-lite" />
+        </div>
+
+        <div class="model-field">
+          <label for="modelBaseUrlInput">Base URL API</label>
+          <input id="modelBaseUrlInput" type="text" placeholder="https://generativelanguage.googleapis.com/v1beta/openai" />
+        </div>
+
+        <div id="modelApiKeyField" class="model-field">
+          <label for="modelApiKeyInput">3. Nhập API Key <span id="modelKeyStatus"></span></label>
+          <input id="modelApiKeyInput" type="password" placeholder="Dán API Key mới (để trống nếu giữ nguyên key cũ)" />
+        </div>
+
+        <div id="modelFeedback"></div>
+
+        <div class="msg-actions">
+          <button id="modelSaveBtn" type="button" class="accept-fix-btn">Lưu vào .env &amp; Kích hoạt</button>
+        </div>
+      </div>
+    </section>
 
     <section id="docsPanel" class="history-panel" hidden>
       <div class="history-header">
@@ -3062,6 +3349,19 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       const statusText = document.getElementById('statusText');
       const mockNoticeBar = document.getElementById('mockNoticeBar');
       const switchBackendBtn = document.getElementById('switchBackendBtn');
+      const modelBtn = document.getElementById('modelBtn');
+      const modelPanel = document.getElementById('modelPanel');
+      const modelCloseBtn = document.getElementById('modelCloseBtn');
+      const modelPresetSelect = document.getElementById('modelPresetSelect');
+      const modelGuideBox = document.getElementById('modelGuideBox');
+      const modelNameSelect = document.getElementById('modelNameSelect');
+      const modelCustomInput = document.getElementById('modelCustomInput');
+      const modelBaseUrlInput = document.getElementById('modelBaseUrlInput');
+      const modelApiKeyField = document.getElementById('modelApiKeyField');
+      const modelKeyStatus = document.getElementById('modelKeyStatus');
+      const modelApiKeyInput = document.getElementById('modelApiKeyInput');
+      const modelFeedback = document.getElementById('modelFeedback');
+      const modelSaveBtn = document.getElementById('modelSaveBtn');
       const docsBtn = document.getElementById('docsBtn');
       const historyBtn = document.getElementById('historyBtn');
       const newSessionBtn = document.getElementById('newSessionBtn');
@@ -3116,6 +3416,132 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         health: ${initialHealthJson},
         context: null
       };
+
+      let modelOpen = false;
+      let modelState = {
+        config: null,
+        saving: false,
+        error: null,
+        notice: null
+      };
+
+      const MODEL_PRESETS = {
+        gemini: {
+          provider: 'openai_compatible',
+          baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          models: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3-flash-preview'],
+          requiresKey: true,
+          guideUrl: 'https://aistudio.google.com/apikey',
+          guideBtn: 'Mở Google AI Studio lấy API Key miễn phí ↗',
+          steps: [
+            'Đăng nhập tài khoản Google tại Google AI Studio (miễn phí Free Tier).',
+            'Bấm "Create API key" → chọn hoặc tạo project → sao chép khóa bắt đầu bằng AIza...',
+            'Dán khóa vào ô API Key bên dưới rồi bấm "Lưu vào .env & Kích hoạt".'
+          ]
+        },
+        groq: {
+          provider: 'openai_compatible',
+          baseUrl: 'https://api.groq.com/openai/v1',
+          models: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
+          requiresKey: true,
+          guideUrl: 'https://console.groq.com/keys',
+          guideBtn: 'Mở Groq Console lấy API Key miễn phí ↗',
+          steps: [
+            'Đăng nhập Groq Console (bằng Google hoặc GitHub — có Free Tier miễn phí).',
+            'Vào mục API Keys → bấm "Create API Key" → sao chép khóa gsk_...',
+            'Dán vào ô API Key bên dưới và bấm "Lưu vào .env & Kích hoạt".'
+          ]
+        },
+        openrouter: {
+          provider: 'openai_compatible',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          models: [
+            'openrouter/free',
+            'google/gemma-4-31b-it:free',
+            'z-ai/glm-5.3:free'
+          ],
+          requiresKey: true,
+          guideUrl: 'https://openrouter.ai/keys',
+          guideBtn: 'Mở OpenRouter lấy API Key miễn phí ↗',
+          steps: [
+            'Đăng nhập OpenRouter (openrouter.ai — openrouter/free và các model :free dùng miễn phí).',
+            'Vào Keys → "Create Key" → sao chép khóa sk-or-...',
+            'Dán vào ô API Key bên dưới rồi bấm "Lưu vào .env & Kích hoạt".'
+          ]
+        },
+        ollama: {
+          provider: 'ollama',
+          baseUrl: 'http://host.docker.internal:11434',
+          models: ['qwen2.5-coder:3b', 'qwen2.5-coder:7b', 'deepseek-coder-v2'],
+          requiresKey: false,
+          guideUrl: 'https://ollama.com/download',
+          guideBtn: 'Tải Ollama miễn phí cho Windows ↗',
+          steps: [
+            'Cài Ollama trên máy và chạy lệnh "ollama serve" trong PowerShell.',
+            'Tải model bằng lệnh "ollama pull qwen2.5-coder:3b" (hoặc bản 7b).',
+            'Không cần API Key — bấm "Lưu vào .env & Kích hoạt" để dùng cục bộ.'
+          ]
+        }
+      };
+
+      function detectPresetKey(cfg) {
+        if (!cfg) { return 'gemini'; }
+        if (cfg.provider === 'ollama') { return 'ollama'; }
+        const url = String(cfg.base_url || '').toLowerCase();
+        if (url.includes('groq.com')) { return 'groq'; }
+        if (url.includes('openrouter.ai')) { return 'openrouter'; }
+        return 'gemini';
+      }
+
+      function populatePresetUi(presetKey, preferredModel, preferredUrl) {
+        const preset = MODEL_PRESETS[presetKey] || MODEL_PRESETS.gemini;
+        modelPresetSelect.value = presetKey;
+        modelGuideBox.innerHTML =
+          '<strong>Hướng dẫn lấy khóa &amp; kết nối:</strong>' +
+          '<ol>' + preset.steps.map(function (s) { return '<li>' + escapeHtml(s) + '</li>'; }).join('') + '</ol>' +
+          '<button type="button" class="model-guide-link" data-guide-url="' + escapeHtml(preset.guideUrl) + '">' + escapeHtml(preset.guideBtn) + '</button>';
+
+        modelNameSelect.innerHTML = preset.models
+          .map(function (m) { return '<option value="' + escapeHtml(m) + '">' + escapeHtml(m) + '</option>'; })
+          .join('');
+        const targetModel =
+          preferredModel && preset.models.indexOf(preferredModel) >= 0
+            ? preferredModel
+            : preset.models[0];
+        modelNameSelect.value = targetModel;
+        modelCustomInput.value = targetModel;
+        modelBaseUrlInput.value = preferredUrl || preset.baseUrl;
+        modelApiKeyField.hidden = !preset.requiresKey;
+      }
+
+      function renderModelPanel() {
+        modelPanel.hidden = !modelOpen;
+        modelBtn.classList.toggle('active-toggle', modelOpen);
+        if (modelOpen) {
+          docsPanel.hidden = true;
+          historyPanel.hidden = true;
+          chatThread.hidden = true;
+        } else {
+          docsPanel.hidden = !docsOpen;
+          historyPanel.hidden = docsOpen || !historyOpen;
+          chatThread.hidden = docsOpen || historyOpen;
+        }
+        if (modelState.config && modelState.config.has_api_key) {
+          modelKeyStatus.textContent = '(Đã lưu: ' + (modelState.config.api_key_preview || '****') + ')';
+        } else {
+          modelKeyStatus.textContent = '(Chưa có key)';
+        }
+        modelSaveBtn.disabled = Boolean(modelState.saving);
+        modelSaveBtn.textContent = modelState.saving ? 'Đang lưu & kiểm tra...' : 'Lưu vào .env & Kích hoạt';
+        let fb = '';
+        if (modelState.error) {
+          fb += '<div class="msg error"><div class="msg-body">' + escapeHtml(modelState.error) + '</div></div>';
+        }
+        if (modelState.notice) {
+          fb += '<div class="model-notice">' + escapeHtml(modelState.notice) + '</div>';
+        }
+        modelFeedback.innerHTML = fb;
+      }
 
       let docsOpen = false;
       let docsState = {
@@ -3349,9 +3775,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         docsBtn.textContent = docsLabelCount > 0 ? 'Tài liệu (' + docsLabelCount + ')' : 'Tài liệu';
         docsBtn.classList.toggle('active-toggle', docsOpen);
 
-        docsPanel.hidden = !docsOpen;
-        historyPanel.hidden = docsOpen || !historyOpen;
-        chatThread.hidden = docsOpen || historyOpen;
+        docsPanel.hidden = !docsOpen || modelOpen;
+        historyPanel.hidden = modelOpen || docsOpen || !historyOpen;
+        chatThread.hidden = modelOpen || docsOpen || historyOpen;
         historyBtn.classList.toggle('active-toggle', !docsOpen && historyOpen);
 
         for (const btn of docsModeButtons) {
@@ -3468,9 +3894,9 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       }
 
       function renderHistory() {
-        docsPanel.hidden = !docsOpen;
-        historyPanel.hidden = docsOpen || !historyOpen;
-        chatThread.hidden = docsOpen || historyOpen;
+        docsPanel.hidden = !docsOpen || modelOpen;
+        historyPanel.hidden = modelOpen || docsOpen || !historyOpen;
+        chatThread.hidden = modelOpen || docsOpen || historyOpen;
         docsBtn.classList.toggle('active-toggle', docsOpen);
         historyBtn.classList.toggle('active-toggle', !docsOpen && historyOpen);
 
@@ -3612,13 +4038,19 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                     '</div>';
                 }
               } else if (msg.suggestedCode !== null && msg.suggestedCode !== undefined) {
+                const targetLoc =
+                  (msg.rootCauseAnalysis && (msg.rootCauseAnalysis.fix_location || msg.rootCauseAnalysis.root_cause)) || null;
+                const previewTitle = targetLoc
+                  ? escapeHtml(targetLoc.relative_path) + ' (dòng ' + targetLoc.start_line + '–' + targetLoc.end_line + ')'
+                  : 'Code Preview';
                 specialBlocks +=
                   '<div class="suggested-fix">' +
                     '<div class="suggested-fix-header">' +
-                      '<span>Code Preview</span>' +
+                      '<span>' + previewTitle + '</span>' +
                       '<div class="suggested-fix-actions">' +
                         '<button type="button" class="copy-btn" data-copy-target="suggested">Sao chép</button>' +
-                        '<button type="button" class="apply-btn" data-action="apply-fix" data-message-id="' + escapeHtml(msg.id) + '">Áp dụng sửa</button>' +
+                        '<button type="button" class="apply-btn" data-action="apply-fix" data-message-id="' + escapeHtml(msg.id) + '">Xem Diff</button>' +
+                        '<button type="button" class="accept-fix-btn" data-action="accept-single-fix" data-message-id="' + escapeHtml(msg.id) + '">Áp dụng sửa</button>' +
                       '</div>' +
                     '</div>' +
                     '<pre><code>' + escapeHtml(msg.suggestedCode) + '</code></pre>' +
@@ -3853,7 +4285,88 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         });
       }
 
+      if (modelBtn) {
+        modelBtn.addEventListener('click', function () {
+          modelOpen = !modelOpen;
+          if (modelOpen) {
+            docsOpen = false;
+            historyOpen = false;
+            populatePresetUi(
+              detectPresetKey(modelState.config),
+              modelState.config ? modelState.config.model : '',
+              modelState.config ? modelState.config.base_url : ''
+            );
+            vscode.postMessage({ command: 'getLlmConfig' });
+          }
+          renderModelPanel();
+        });
+      }
+
+      if (modelCloseBtn) {
+        modelCloseBtn.addEventListener('click', function () {
+          modelOpen = false;
+          renderModelPanel();
+        });
+      }
+
+      if (modelPresetSelect) {
+        modelPresetSelect.addEventListener('change', function () {
+          populatePresetUi(modelPresetSelect.value, '', '');
+        });
+      }
+
+      if (modelNameSelect) {
+        modelNameSelect.addEventListener('change', function () {
+          modelCustomInput.value = modelNameSelect.value;
+        });
+      }
+
+      if (modelGuideBox) {
+        modelGuideBox.addEventListener('click', function (e) {
+          const t = e.target;
+          if (t instanceof HTMLElement) {
+            const btn = t.closest('[data-guide-url]');
+            if (btn) {
+              const url = btn.getAttribute('data-guide-url') || '';
+              if (url) {
+                vscode.postMessage({ command: 'openProviderGuideUrl', url: url });
+              }
+            }
+          }
+        });
+      }
+
+      if (modelSaveBtn) {
+        modelSaveBtn.addEventListener('click', function () {
+          const preset = MODEL_PRESETS[modelPresetSelect.value] || MODEL_PRESETS.gemini;
+          const modelName = (modelCustomInput.value || modelNameSelect.value || '').trim();
+          const baseUrl = (modelBaseUrlInput.value || preset.baseUrl).trim();
+          const rawKey = (modelApiKeyInput.value || '').trim();
+          if (!modelName || !baseUrl) {
+            modelState.error = 'Vui lòng nhập đầy đủ Tên mô hình và Base URL.';
+            renderModelPanel();
+            return;
+          }
+          modelState.error = null;
+          modelState.notice = null;
+          modelState.saving = true;
+          renderModelPanel();
+          vscode.postMessage({
+            command: 'saveLlmConfig',
+            config: {
+              provider: preset.provider,
+              base_url: baseUrl,
+              model: modelName,
+              api_key: rawKey.length > 0 ? rawKey : null,
+              allow_remote: false
+            }
+          });
+          modelApiKeyInput.value = '';
+        });
+      }
+
       docsBtn.addEventListener('click', function () {
+        modelOpen = false;
         docsOpen = !docsOpen;
         if (docsOpen) {
           historyOpen = false;
@@ -4105,6 +4618,42 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           return;
         }
 
+        const acceptSingleBtn = target.closest('[data-action="accept-single-fix"]');
+        if (acceptSingleBtn) {
+          const messageId = acceptSingleBtn.getAttribute('data-message-id') || '';
+          const matched = (state.messages || []).find(function (m) {
+            return m && m.id === messageId;
+          });
+          const container = acceptSingleBtn.closest('.suggested-fix');
+          const codeEl = container ? container.querySelector('pre code') : null;
+          const suggestedCode = matched && typeof matched.suggestedCode === 'string'
+            ? matched.suggestedCode
+            : (codeEl ? codeEl.textContent || '' : '');
+          const rcaLoc = matched && matched.rootCauseAnalysis
+            ? (matched.rootCauseAnalysis.fix_location || matched.rootCauseAnalysis.root_cause)
+            : null;
+          const fc = matched ? matched.fileContext : null;
+          const fixPayload = rcaLoc
+            ? {
+                relative_path: rcaLoc.relative_path,
+                start_line: rcaLoc.start_line,
+                end_line: rcaLoc.end_line,
+                code: suggestedCode
+              }
+            : (fc
+                ? {
+                    relative_path: fc.relative_path,
+                    start_line: fc.start_line,
+                    end_line: fc.end_line,
+                    code: suggestedCode
+                  }
+                : null);
+          if (fixPayload) {
+            vscode.postMessage({ command: 'applyFileFix', fix: fixPayload, directAccept: true });
+          }
+          return;
+        }
+
         const applyBtn = target.closest('[data-action="apply-fix"]');
         if (applyBtn) {
           const messageId = applyBtn.getAttribute('data-message-id') || '';
@@ -4227,6 +4776,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
             }
             renderDocsPanel();
             renderControls();
+          } else if (msg.type === 'llmConfigUpdate') {
+            if (msg.config) {
+              modelState.config = msg.config;
+              if (modelOpen) {
+                populatePresetUi(
+                  detectPresetKey(msg.config),
+                  msg.config.model || '',
+                  msg.config.base_url || ''
+                );
+              }
+            }
+            modelState.saving = Boolean(msg.saving);
+            modelState.error = msg.error || null;
+            modelState.notice = msg.notice || null;
+            renderModelPanel();
           } else if (msg.type === 'terminalCaptureUpdate') {
             state.terminalCapture = msg.terminalCapture || null;
             state.attachCapturedTerminal = Boolean(msg.attachCapturedTerminal);

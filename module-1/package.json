@@ -89,7 +89,7 @@
         },
         "aiCodingMentor.requestTimeoutMs": {
           "type": "number",
-          "default": 100000,
+          "default": 135000,
           "minimum": 1000,
           "description": "HTTP request timeout in milliseconds for analyze requests."
         },

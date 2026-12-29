@@ -200,3 +200,21 @@ export interface SessionListResponse {
   limit?: number;
   offset?: number;
 }
+
+export interface LlmConfigState {
+  provider: string;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_preview?: string;
+  allow_remote?: boolean;
+  llm_status?: string;
+}
+
+export interface LlmConfigUpdatePayload {
+  provider: string;
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  allow_remote?: boolean;
+}

@@ -1481,3 +1481,20 @@ test('Smart Context helpers parse stack traces, focus large files around line 90
     ['pkg.file_c', 'helper', './utils']
   );
 });
+
+test('upsertEnvContent updates LLM keys while preserving comments and MODULE3_INTERNAL_TOKEN', () => {
+  const { upsertEnvContent } = loadTsModule('src/services/envFileWriter.ts', {
+    vscode: createVscodeMock(),
+  });
+  const initial = '# keep comment\nMODULE3_INTERNAL_TOKEN=secret-token\nLLM_PROVIDER=ollama\nLLM_MODEL=old\n';
+  const next = upsertEnvContent(initial, {
+    LLM_PROVIDER: 'openai_compatible',
+    LLM_MODEL: 'gemini-3.5-flash-lite',
+    LLM_API_KEY: 'AIzaTestKey1234',
+  });
+  assert.ok(next.includes('# keep comment'));
+  assert.ok(next.includes('MODULE3_INTERNAL_TOKEN=secret-token'));
+  assert.ok(next.includes('LLM_PROVIDER=openai_compatible'));
+  assert.ok(next.includes('LLM_MODEL=gemini-3.5-flash-lite'));
+  assert.ok(next.includes('LLM_API_KEY=AIzaTestKey1234'));
+});

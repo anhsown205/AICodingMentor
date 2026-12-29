@@ -110,7 +110,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       await setUseMockMode(false);
     },
     terminalCapture,
-    highlightManager
+    highlightManager,
+    context.extensionPath
   );
   void sidebarProvider.refreshHealth();
 

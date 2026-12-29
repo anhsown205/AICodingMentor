@@ -391,7 +391,11 @@ async def run_debug_orchestration(
                 "RAG_UNAVAILABLE",
             }:
                 db.log_audit(request_id, "ai_orchestration", 503, "AI_SERVICE_UNAVAILABLE")
-                raise AppException(503, "AI_SERVICE_UNAVAILABLE", "AI Engine hoặc kho tri thức hiện không khả dụng.")
+                raise AppException(
+                    503,
+                    "AI_SERVICE_UNAVAILABLE",
+                    error_message or "AI Engine hoặc kho tri thức hiện không khả dụng.",
+                )
             if error_code == "GUARDRAIL_VIOLATION":
                 db.log_audit(request_id, "ai_orchestration", 502, "GUARDRAIL_VIOLATION")
                 raise AppException(

@@ -18,10 +18,15 @@ from app.env_cache import load_env_config
 from app.schemas import RootCauseAnalysis, SuggestedFileFix
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
+OVERRIDE_ENV_FILE = Path(
+    (Path("/data") if Path("/data").exists() else Path(__file__).resolve().parents[1] / ".data")
+    / "llm_override.env"
+)
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5-coder:3b"
 DEFAULT_TIMEOUT_SECONDS = 22
-MAX_TIMEOUT_SECONDS = 120
+MAX_TIMEOUT_SECONDS = 180
+DEFAULT_OLLAMA_NUM_CTX = 4096
 MAX_ATTEMPTS = 3
 SUPPORTED_PROVIDERS = {"ollama", "openai_compatible"}
 logger = logging.getLogger(__name__)
@@ -175,8 +180,96 @@ def _is_valid_http_url(value: str) -> bool:
         return False
 
 
+def _load_override_values() -> dict[str, str]:
+    if not OVERRIDE_ENV_FILE.exists():
+        return {}
+    from dotenv import dotenv_values
+
+    raw = dotenv_values(OVERRIDE_ENV_FILE, interpolate=False)
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+def _mask_secret(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= 8:
+        return "*" * len(cleaned)
+    return f"{cleaned[:4]}...{cleaned[-4:]}"
+
+
+def get_public_llm_config() -> dict:
+    cfg = _read_config()
+    return {
+        "provider": cfg.provider,
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "has_api_key": bool(cfg.api_key),
+        "api_key_preview": _mask_secret(cfg.api_key),
+        "allow_remote": cfg.allow_remote,
+    }
+
+
+def save_runtime_llm_config(
+    *,
+    provider: str,
+    base_url: str,
+    model: str,
+    api_key: str | None = None,
+    allow_remote: bool = False,
+) -> LLMConfig:
+    existing = _load_override_values()
+    try:
+        current_cfg = _read_config()
+        fallback_key = current_cfg.api_key
+    except AIServiceError:
+        fallback_key = existing.get("LLM_API_KEY", "")
+
+    resolved_provider = provider.strip().lower()
+    if resolved_provider == "openai":
+        resolved_provider = "openai_compatible"
+    resolved_base_url = base_url.strip()
+    resolved_model = model.strip()
+    resolved_key = fallback_key if api_key is None else api_key.strip()
+
+    candidate_lines = [
+        f"LLM_PROVIDER={resolved_provider}",
+        f"ALLOW_REMOTE_OLLAMA={'true' if allow_remote else 'false'}",
+    ]
+    if resolved_provider == "ollama":
+        candidate_lines.extend(
+            [
+                f"OLLAMA_BASE_URL={resolved_base_url}",
+                f"OLLAMA_MODEL={resolved_model}",
+                f"LLM_BASE_URL=",
+                f"LLM_MODEL=",
+                f"LLM_API_KEY={resolved_key}",
+            ]
+        )
+    else:
+        candidate_lines.extend(
+            [
+                f"LLM_BASE_URL={resolved_base_url}",
+                f"LLM_MODEL={resolved_model}",
+                f"LLM_API_KEY={resolved_key}",
+            ]
+        )
+
+    OVERRIDE_ENV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    previous_content = OVERRIDE_ENV_FILE.read_text(encoding="utf-8") if OVERRIDE_ENV_FILE.exists() else None
+    OVERRIDE_ENV_FILE.write_text("\n".join(candidate_lines) + "\n", encoding="utf-8")
+    try:
+        return _read_config()
+    except AIServiceError:
+        if previous_content is None:
+            OVERRIDE_ENV_FILE.unlink(missing_ok=True)
+        else:
+            OVERRIDE_ENV_FILE.write_text(previous_content, encoding="utf-8")
+        raise
+
+
 def _read_config() -> LLMConfig:
-    config = load_env_config(ENV_FILE)
+    config = {**load_env_config(ENV_FILE), **_load_override_values()}
     raw_provider = (config.get("LLM_PROVIDER") or "ollama").strip().lower()
     provider_aliases = {"openai": "openai_compatible"}
     provider = provider_aliases.get(raw_provider, raw_provider)
@@ -296,9 +389,9 @@ async def check_llm_health(cfg: LLMConfig | None = None) -> tuple[str, str, str]
     req_kwargs = {"headers": headers} if headers else {}
 
     try:
-        async with _acquire_http_client(2.0) as (client, is_shared):
+        async with _acquire_http_client(6.0) as (client, is_shared):
             if is_shared:
-                req_kwargs["timeout"] = 2.0
+                req_kwargs["timeout"] = 6.0
             if resolved.provider == "ollama":
                 response = await client.get(f"{resolved.base_url}/api/tags", **req_kwargs)
                 response.raise_for_status()
@@ -391,13 +484,18 @@ async def request_guidance(
 
     if cfg.provider == "ollama":
         endpoint = f"{cfg.base_url}/api/chat"
+        raw_ctx = (load_env_config(ENV_FILE).get("OLLAMA_NUM_CTX") or "").strip()
+        try:
+            num_ctx = max(2048, min(16384, int(raw_ctx))) if raw_ctx else DEFAULT_OLLAMA_NUM_CTX
+        except ValueError:
+            num_ctx = DEFAULT_OLLAMA_NUM_CTX
         payload: dict = {
             "model": cfg.model,
             "messages": list(base_messages),
             "format": response_schema,
             "stream": False,
-            "keep_alive": "15m",
-            "options": {"temperature": 0.1, "num_predict": num_predict},
+            "keep_alive": "30m",
+            "options": {"temperature": 0.1, "num_predict": num_predict, "num_ctx": num_ctx},
         }
     else:
         endpoint = _openai_chat_url(cfg.base_url)
@@ -418,7 +516,7 @@ async def request_guidance(
         }
 
     headers = _build_auth_headers(cfg)
-    use_json_object_fallback = False
+    response_format_mode = "json_schema"
     deadline = time.monotonic() + timeout
 
     try:
@@ -430,8 +528,10 @@ async def request_guidance(
                         payload["options"]["temperature"] = temp
                     else:
                         payload["temperature"] = temp
-                        if use_json_object_fallback:
+                        if response_format_mode == "json_object":
                             payload["response_format"] = {"type": "json_object"}
+                        elif response_format_mode == "none":
+                            payload.pop("response_format", None)
 
                     failed_response: httpx.Response | None = None
                     try:
@@ -442,13 +542,13 @@ async def request_guidance(
                             post_kwargs["timeout"] = max(0.5, deadline - time.monotonic())
                         response = await client.post(endpoint, **post_kwargs)
 
-                        # Some OpenAI-compatible gateways support json_object but reject json_schema with HTTP 400/422.
+                        # Fallback: json_schema -> json_object -> plain text JSON for strict/limited gateways
                         if (
                             cfg.provider == "openai_compatible"
                             and response.status_code in (400, 422)
-                            and not use_json_object_fallback
+                            and response_format_mode == "json_schema"
                         ):
-                            use_json_object_fallback = True
+                            response_format_mode = "json_object"
                             payload["response_format"] = {"type": "json_object"}
                             retry_kwargs: dict = {"json": payload}
                             if headers:
@@ -456,6 +556,20 @@ async def request_guidance(
                             if is_shared:
                                 retry_kwargs["timeout"] = max(0.5, deadline - time.monotonic())
                             response = await client.post(endpoint, **retry_kwargs)
+
+                        if (
+                            cfg.provider == "openai_compatible"
+                            and response.status_code in (400, 422)
+                            and response_format_mode == "json_object"
+                        ):
+                            response_format_mode = "none"
+                            payload.pop("response_format", None)
+                            retry_kwargs2: dict = {"json": payload}
+                            if headers:
+                                retry_kwargs2["headers"] = headers
+                            if is_shared:
+                                retry_kwargs2["timeout"] = max(0.5, deadline - time.monotonic())
+                            response = await client.post(endpoint, **retry_kwargs2)
 
                         response.raise_for_status()
                         data = response.json()

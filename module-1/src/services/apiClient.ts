@@ -4,6 +4,8 @@ import {
   CodeLocation,
   DebugAnalyzeResponse,
   DocumentListResponse,
+  LlmConfigState,
+  LlmConfigUpdatePayload,
   PedagogicalLevel,
   ReferenceItem,
   RootCauseAnalysis,
@@ -632,6 +634,86 @@ export class MentorApiClient {
     if (!response.ok) {
       throw this.buildHttpError(response.status, parsed);
     }
+  }
+
+  public async getLlmConfig(signal?: AbortSignal): Promise<LlmConfigState> {
+    if (this.isMockMode()) {
+      return {
+        provider: 'mock',
+        base_url: '',
+        model: 'mock-mentor',
+        has_api_key: false,
+        api_key_preview: '',
+        allow_remote: false,
+      };
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const response = await this.fetchWithTimeoutAndAbort(
+      `${baseUrl}/api/v1/llm/config`,
+      { method: 'GET', headers: this.buildHeaders() },
+      10_000,
+      signal,
+      baseUrl
+    );
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok || !parsed || typeof parsed !== 'object') {
+      throw this.buildHttpError(response.status, parsed);
+    }
+    const obj = parsed as Record<string, unknown>;
+    return {
+      provider: String(obj.provider ?? 'openai_compatible'),
+      base_url: String(obj.base_url ?? ''),
+      model: String(obj.model ?? ''),
+      has_api_key: Boolean(obj.has_api_key),
+      api_key_preview: typeof obj.api_key_preview === 'string' ? obj.api_key_preview : '',
+      allow_remote: Boolean(obj.allow_remote),
+      llm_status: typeof obj.llm_status === 'string' ? obj.llm_status : undefined,
+    };
+  }
+
+  public async updateLlmConfig(
+    payload: LlmConfigUpdatePayload,
+    signal?: AbortSignal
+  ): Promise<LlmConfigState> {
+    if (this.isMockMode()) {
+      return {
+        provider: payload.provider,
+        base_url: payload.base_url,
+        model: payload.model,
+        has_api_key: Boolean(payload.api_key),
+        api_key_preview: '',
+        allow_remote: Boolean(payload.allow_remote),
+        llm_status: 'up',
+      };
+    }
+
+    const baseUrl = this.normalizeBaseUrl(this.getConfig().backendBaseUrl);
+    const response = await this.fetchWithTimeoutAndAbort(
+      `${baseUrl}/api/v1/llm/config`,
+      {
+        method: 'PUT',
+        headers: this.buildHeaders(),
+        body: JSON.stringify(payload),
+      },
+      15_000,
+      signal,
+      baseUrl
+    );
+    const parsed = await this.parseJsonResponse(response);
+    if (!response.ok || !parsed || typeof parsed !== 'object') {
+      throw this.buildHttpError(response.status, parsed);
+    }
+    const obj = parsed as Record<string, unknown>;
+    return {
+      provider: String(obj.provider ?? payload.provider),
+      base_url: String(obj.base_url ?? payload.base_url),
+      model: String(obj.model ?? payload.model),
+      has_api_key: Boolean(obj.has_api_key),
+      api_key_preview: typeof obj.api_key_preview === 'string' ? obj.api_key_preview : '',
+      allow_remote: Boolean(obj.allow_remote),
+      llm_status: typeof obj.llm_status === 'string' ? obj.llm_status : undefined,
+    };
   }
 
   private buildMultipartBody(

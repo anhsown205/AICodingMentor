@@ -8,9 +8,16 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
-from app.ai import AIServiceError, check_llm_health, close_http_client, init_http_client
+from app.ai import (
+    AIServiceError,
+    check_llm_health,
+    close_http_client,
+    get_public_llm_config,
+    init_http_client,
+    save_runtime_llm_config,
+)
 from app.diagnosis import diagnose
 from app.rag import RagUnavailableError, rag_service
 from app.routers import rag
@@ -210,6 +217,40 @@ async def diagnose_code_stream(
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class LlmConfigUpdateRequest(BaseModel):
+    provider: str = Field(min_length=1, max_length=40)
+    base_url: str = Field(min_length=1, max_length=500)
+    model: str = Field(min_length=1, max_length=150)
+    api_key: str | None = Field(default=None, max_length=500)
+    allow_remote: bool = False
+
+
+@app.get("/internal/v1/llm/config")
+async def get_llm_config(_auth: None = Depends(require_internal_token)):
+    return get_public_llm_config()
+
+
+@app.put("/internal/v1/llm/config")
+async def update_llm_config(
+    payload: LlmConfigUpdateRequest,
+    _auth: None = Depends(require_internal_token),
+):
+    cfg = save_runtime_llm_config(
+        provider=payload.provider,
+        base_url=payload.base_url,
+        model=payload.model,
+        api_key=payload.api_key,
+        allow_remote=payload.allow_remote,
+    )
+    provider, model, llm_status = await check_llm_health(cfg)
+    return {
+        **get_public_llm_config(),
+        "llm_provider": provider,
+        "llm_model": model,
+        "llm_status": llm_status,
+    }
 
 
 app.include_router(rag.router)
