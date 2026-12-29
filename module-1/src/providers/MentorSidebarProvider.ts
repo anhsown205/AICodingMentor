@@ -7,6 +7,7 @@ import {
 } from '../services/apiClient';
 import { ContextCollector } from '../services/contextCollector';
 import { SuggestedCodeContentProvider } from '../services/diffProvider';
+import { EditorHighlightManager } from '../services/highlightManager';
 import { sanitizeTerminalLog, splitMessageAndTerminalLog } from '../services/sanitizer';
 import { TerminalCaptureService } from '../services/terminalCapture';
 import {
@@ -14,12 +15,16 @@ import {
   AnalyzeDebugRequest,
   BackendHealthStatus,
   CapturedTerminalError,
+  CodeLocation,
   ContextPreview,
   FileContext,
   PedagogicalLevel,
   ReferenceItem,
+  RelatedCodeContext,
   ResolvedAnalysisMode,
+  RootCauseAnalysis,
   SessionSummary,
+  SuggestedFileFix,
   UserDocumentItem,
 } from '../types/contract';
 
@@ -39,7 +44,9 @@ interface AssistantChatMessage {
   level: PedagogicalLevel;
   answer: string;
   suggestedCode: string | null;
+  suggestedFixes?: SuggestedFileFix[];
   references: ReferenceItem[];
+  rootCauseAnalysis?: RootCauseAnalysis | null;
   analysisMode?: ResolvedAnalysisMode;
   usedUserDocs?: string[];
   fileContext?: FileContext | null;
@@ -84,6 +91,7 @@ interface ContextSnapshot {
   diagnostics: AnalyzeDebugRequest['diagnostics'];
   fileContext: FileContext;
   selectionRange: vscode.Range | null;
+  relatedContexts?: RelatedCodeContext[];
   rawTerminalLog: string | null;
   includeTerminal: boolean;
   analysisMode: AnalysisMode;
@@ -116,6 +124,10 @@ type WebviewIncomingMessage =
   | { command?: 'cancelRequest'; type?: 'cancelRequest' }
   | { command?: 'selectLevel'; type?: 'selectLevel'; selectedLevel: PedagogicalLevel }
   | { command?: 'setIncludeTerminal'; type?: 'setIncludeTerminal'; includeTerminal: boolean }
+  | { command?: 'clearHighlights'; type?: 'clearHighlights' }
+  | { command?: 'jumpToLocation'; type?: 'jumpToLocation'; location: CodeLocation }
+  | { command?: 'applyFileFix'; type?: 'applyFileFix'; fix: SuggestedFileFix; directAccept?: boolean }
+  | { command?: 'applyAllFileFixes'; type?: 'applyAllFileFixes'; fixes: SuggestedFileFix[] }
   | { command?: 'newSession'; type?: 'newSession' }
   | { command?: 'checkHealth'; type?: 'checkHealth' }
   | { command?: 'switchToBackend'; type?: 'switchToBackend' }
@@ -179,7 +191,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       autoCollectDiagnostics: true,
     }),
     private readonly onRequestSwitchToBackend?: () => Promise<void>,
-    private readonly terminalCapture?: TerminalCaptureService
+    private readonly terminalCapture?: TerminalCaptureService,
+    private readonly highlightManager?: EditorHighlightManager
   ) {
     const initialInclude = Boolean(
       this.getRuntimeSettings().includeTerminalByDefault
@@ -245,6 +258,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
 
   public async resetSession(): Promise<void> {
     this.cancelOngoingRequest();
+    this.highlightManager?.clear();
     this.sessionId = null;
     this.messages = [];
     this.isLoading = false;
@@ -349,6 +363,36 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         case 'newSession':
           await this.resetSession();
           break;
+
+        case 'jumpToLocation': {
+          const loc = (msg as { location?: CodeLocation }).location;
+          if (loc && this.highlightManager) {
+            await this.highlightManager.jumpToLocation(loc);
+          }
+          break;
+        }
+
+        case 'clearHighlights':
+          this.highlightManager?.clear();
+          break;
+
+        case 'applyFileFix': {
+          const payload = msg as { fix?: SuggestedFileFix; directAccept?: boolean };
+          if (payload.fix) {
+            await this.handleApplyFileFix(payload.fix, Boolean(payload.directAccept));
+          }
+          break;
+        }
+
+        case 'applyAllFileFixes': {
+          const fixes = (msg as { fixes?: SuggestedFileFix[] }).fixes;
+          if (Array.isArray(fixes)) {
+            for (const fix of fixes) {
+              await this.handleApplyFileFix(fix);
+            }
+          }
+          break;
+        }
 
         case 'checkHealth':
           if (this.apiClient.isMockMode() || this.healthStatus.mode === 'mock') {
@@ -613,9 +657,14 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     this.syncFullState();
 
     const { autoCollectDiagnostics } = this.getRuntimeSettings();
-    const collected = this.contextCollector.collect({
-      autoCollectDiagnostics,
-    });
+    const collected =
+      typeof this.contextCollector.collectSmart === 'function'
+        ? await this.contextCollector.collectSmart({
+            autoCollectDiagnostics,
+            terminalLog: sanitizedTerminalLog,
+            maxCodeLines: this.apiClient.getMaxCodeLines(),
+          })
+        : this.contextCollector.collect({ autoCollectDiagnostics });
 
     let code = '';
     let language = this.inferLanguageFromTerminalLog(sanitizedTerminalLog);
@@ -628,6 +677,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       document_version: 1,
     };
     let capturedSelectionRange: vscode.Range | null = null;
+    let relatedContexts: RelatedCodeContext[] = [];
 
     if (collected.ok) {
       code = collected.data.code;
@@ -635,6 +685,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics = collected.data.diagnostics;
       fileContext = collected.data.file_context;
       capturedSelectionRange = collected.data.selectionRange;
+      relatedContexts = collected.data.related_contexts ?? [];
     } else if (!this.apiClient.isMockMode()) {
       this.isLoading = false;
       this.loadingPhase = '';
@@ -664,6 +715,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics,
       fileContext,
       selectionRange: capturedSelectionRange,
+      relatedContexts,
       rawTerminalLog: effectiveRawLog,
       includeTerminal: Boolean(sanitizedTerminalLog),
       analysisMode: this.analysisMode,
@@ -679,6 +731,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics,
       fileContext,
       capturedSelectionRange,
+      relatedContexts,
       rawTerminalLog: effectiveRawLog,
       sanitizedTerminalLog,
       analysisMode: this.analysisMode,
@@ -703,10 +756,19 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     this.syncFullState();
 
     const { autoCollectDiagnostics } = this.getRuntimeSettings();
-    const collected = this.contextCollector.collect({
-      autoCollectDiagnostics,
-    });
     const snapshot = this.lastContextSnapshot;
+    const effectiveRawLogForSmart =
+      rawTerminalLog && rawTerminalLog.trim().length > 0
+        ? rawTerminalLog
+        : (snapshot?.rawTerminalLog ?? null);
+    const collected =
+      typeof this.contextCollector.collectSmart === 'function'
+        ? await this.contextCollector.collectSmart({
+            autoCollectDiagnostics,
+            terminalLog: this.includeTerminal ? sanitizeTerminalLog(effectiveRawLogForSmart) : null,
+            maxCodeLines: this.apiClient.getMaxCodeLines(),
+          })
+        : this.contextCollector.collect({ autoCollectDiagnostics });
 
     let code = '';
     let language = 'python';
@@ -719,6 +781,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       document_version: 1,
     };
     let capturedSelectionRange: vscode.Range | null = null;
+    let relatedContexts: RelatedCodeContext[] = [];
 
     if (
       collected.ok &&
@@ -737,12 +800,14 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         diagnostics = collected.data.diagnostics;
         fileContext = snapshot.fileContext;
         capturedSelectionRange = snapshot.selectionRange;
+        relatedContexts = snapshot.relatedContexts ?? collected.data.related_contexts ?? [];
       } else {
         code = collected.data.code;
         language = collected.data.language;
         diagnostics = collected.data.diagnostics;
         fileContext = collected.data.file_context;
         capturedSelectionRange = collected.data.selectionRange;
+        relatedContexts = collected.data.related_contexts ?? [];
       }
     } else if (snapshot) {
       code = snapshot.code;
@@ -750,12 +815,14 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics = snapshot.diagnostics;
       fileContext = snapshot.fileContext;
       capturedSelectionRange = snapshot.selectionRange;
+      relatedContexts = snapshot.relatedContexts ?? [];
     } else if (collected.ok) {
       code = collected.data.code;
       language = collected.data.language;
       diagnostics = collected.data.diagnostics;
       fileContext = collected.data.file_context;
       capturedSelectionRange = collected.data.selectionRange;
+      relatedContexts = collected.data.related_contexts ?? [];
     } else if (!this.apiClient.isMockMode()) {
       this.isLoading = false;
       this.loadingPhase = '';
@@ -810,6 +877,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics,
       fileContext,
       selectionRange: capturedSelectionRange,
+      relatedContexts,
       rawTerminalLog: effectiveRawLog,
       includeTerminal: this.includeTerminal,
       analysisMode: escalatedAnalysisMode,
@@ -825,6 +893,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics,
       fileContext,
       capturedSelectionRange,
+      relatedContexts,
       rawTerminalLog: effectiveRawLog,
       sanitizedTerminalLog,
       analysisMode: escalatedAnalysisMode,
@@ -842,6 +911,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     diagnostics: AnalyzeDebugRequest['diagnostics'];
     fileContext: FileContext;
     capturedSelectionRange: vscode.Range | null;
+    relatedContexts?: RelatedCodeContext[];
     rawTerminalLog: string | null;
     sanitizedTerminalLog: string | null;
     analysisMode: AnalysisMode;
@@ -857,6 +927,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics,
       fileContext,
       capturedSelectionRange,
+      relatedContexts = [],
       rawTerminalLog,
       sanitizedTerminalLog,
       analysisMode,
@@ -902,6 +973,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       diagnostics,
       terminal_log: sanitizedTerminalLog,
       file_context: fileContext,
+      ...(relatedContexts.length > 0 ? { related_contexts: relatedContexts } : {}),
       use_user_docs: analysisMode !== 'STANDARD',
       analysis_mode: analysisMode,
       selected_document_ids: effectiveSelectedIds,
@@ -978,12 +1050,18 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         answer: response.answer,
         suggestedCode:
           resolvedLevel === 'SOLUTION' ? response.suggested_code : null,
+        suggestedFixes:
+          resolvedLevel === 'SOLUTION' && Array.isArray(response.suggested_fixes)
+            ? response.suggested_fixes
+            : [],
         references: Array.isArray(response.references) ? response.references : [],
+        rootCauseAnalysis: response.root_cause_analysis ?? null,
         analysisMode: response.analysis_mode ?? 'STANDARD',
         usedUserDocs: Array.isArray(response.used_user_docs) ? response.used_user_docs : [],
         fileContext,
         timestamp: this.formatTime(),
       };
+      this.highlightManager?.apply(response.root_cause_analysis ?? null);
       this.messages.push(assistantMessage);
       await this.refreshHealth();
     } catch (err) {
@@ -1035,6 +1113,125 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private buildMergedContentForRange(
+    doc: vscode.TextDocument,
+    fixCode: string,
+    startLine: number,
+    endLine: number
+  ): { mergedText: string; replaceRange: vscode.Range; replaceText: string } {
+    const fullRange = new vscode.Range(
+      new vscode.Position(0, 0),
+      doc.lineAt(Math.max(0, doc.lineCount - 1)).range.end
+    );
+    const safeStart = Math.max(1, Math.min(doc.lineCount, startLine));
+    const safeEnd = Math.max(safeStart, Math.min(doc.lineCount, endLine));
+    const targetSpan = safeEnd - safeStart + 1;
+    const fixLineCount = fixCode.split(/\r?\n/).length;
+
+    const isFullFileFix =
+      (safeStart === 1 && safeEnd >= doc.lineCount) ||
+      (targetSpan < doc.lineCount * 0.5 && fixLineCount >= doc.lineCount * 0.8);
+
+    if (isFullFileFix) {
+      return {
+        mergedText: fixCode,
+        replaceRange: fullRange,
+        replaceText: fixCode,
+      };
+    }
+
+    const originalLines = doc.getText().split(/\r?\n/);
+    const before = originalLines.slice(0, safeStart - 1);
+    const after = originalLines.slice(safeEnd);
+    const mergedText = [...before, fixCode, ...after].join('\n');
+    const replaceRange = new vscode.Range(
+      new vscode.Position(safeStart - 1, 0),
+      doc.lineAt(safeEnd - 1).range.end
+    );
+    return {
+      mergedText,
+      replaceRange,
+      replaceText: fixCode,
+    };
+  }
+
+  private async handleApplyFileFix(
+    fix: SuggestedFileFix,
+    directAccept: boolean = false
+  ): Promise<void> {
+    if (!fix.relative_path || !fix.code) {
+      return;
+    }
+    const openDoc = this.findOpenDocument(fix.relative_path);
+    const targetUri =
+      openDoc?.uri ?? (await this.resolveWorkspaceUri(fix.relative_path));
+
+    if (!targetUri) {
+      const fallbackUri = this.diffProvider.registerSuggestedContent(
+        `${randomUUID()}-${fix.relative_path}`,
+        fix.relative_path,
+        fix.code
+      );
+      await vscode.window.showTextDocument(fallbackUri, { preview: false });
+      void vscode.window.showWarningMessage(
+        `Không tìm thấy tệp "${fix.relative_path}" trong workspace. Đã mở mã đề xuất ở tab riêng.`
+      );
+      return;
+    }
+
+    const targetDoc = openDoc ?? (await vscode.workspace.openTextDocument(targetUri));
+    const { mergedText, replaceRange, replaceText } = this.buildMergedContentForRange(
+      targetDoc,
+      fix.code,
+      fix.start_line,
+      fix.end_line
+    );
+
+    const applyEditNow = async (): Promise<void> => {
+      const freshDoc = await vscode.workspace.openTextDocument(targetUri);
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(freshDoc.uri, replaceRange, replaceText);
+      const applied = await vscode.workspace.applyEdit(edit);
+      if (applied) {
+        await vscode.window.showTextDocument(freshDoc, { preview: false });
+        void vscode.window.showInformationMessage(
+          `Đã áp dụng bản sửa vào ${fix.relative_path} (nhấn Ctrl+Z để hoàn tác).`
+        );
+      } else {
+        void vscode.window.showErrorMessage(
+          `Không thể ghi bản sửa vào ${fix.relative_path}.`
+        );
+      }
+    };
+
+    if (directAccept) {
+      await applyEditNow();
+      return;
+    }
+
+    // Open side-by-side Diff View (Left: original with red deletions, Right: merged fix with green insertions)
+    const suggestedUri = this.diffProvider.registerSuggestedContent(
+      `${randomUUID()}-${fix.relative_path}`,
+      fix.relative_path,
+      mergedText
+    );
+    await vscode.commands.executeCommand(
+      'vscode.diff',
+      targetDoc.uri,
+      suggestedUri,
+      `So sánh sửa: ${fix.relative_path} (Trái: gốc / Phải: bản sửa)`
+    );
+
+    const choice = await vscode.window.showInformationMessage(
+      `Xem Diff của ${fix.relative_path} (đỏ = phần bỏ, xanh = phần sửa). Chấp nhận thay thế vào code gốc?`,
+      'Chấp nhận thay thế',
+      'Để sau'
+    );
+    if (choice === 'Chấp nhận thay thế') {
+      await applyEditNow();
+    }
+  }
+
   private async handleApplySuggestedCode(
     messageId: string | undefined,
     suggestedCode: string,
@@ -1047,6 +1244,39 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         )
       : undefined;
     const fileContext = payloadFileContext ?? matchedMsg?.fileContext ?? null;
+    const fixLocation =
+      matchedMsg?.rootCauseAnalysis?.fix_location ??
+      matchedMsg?.rootCauseAnalysis?.root_cause ??
+      null;
+
+    // If Root Cause fix targets a different file (File B or File C), open Diff View against that target file
+    if (
+      fixLocation &&
+      fixLocation.relative_path &&
+      (!fileContext ||
+        fixLocation.relative_path.replace(/\\/g, '/').toLowerCase() !==
+          fileContext.relative_path.replace(/\\/g, '/').toLowerCase())
+    ) {
+      const targetDoc = this.findOpenDocument(fixLocation.relative_path);
+      const targetUri =
+        targetDoc?.uri ?? (await this.resolveWorkspaceUri(fixLocation.relative_path));
+      const suggestedUri = this.diffProvider.registerSuggestedContent(
+        `${messageId || randomUUID()}-root-cause`,
+        fixLocation.relative_path,
+        suggestedCode
+      );
+      if (targetUri) {
+        await this.handleApplyFileFix({
+          relative_path: fixLocation.relative_path,
+          start_line: fixLocation.start_line,
+          end_line: fixLocation.end_line,
+          code: suggestedCode,
+        });
+      } else {
+        await vscode.window.showTextDocument(suggestedUri, { preview: false });
+      }
+      return;
+    }
 
     if (!fileContext || fileContext.relative_path === '(chưa mở file)') {
       const uri = this.diffProvider.registerSuggestedContent(
@@ -1112,11 +1342,30 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         'vscode.diff',
         originalUri,
         suggestedUri,
-        `So sánh sửa lỗi: ${fileContext.relative_path}`
+        `So sánh sửa lỗi: ${fileContext.relative_path} (Trái: gốc / Phải: bản sửa)`
       );
-      void vscode.window.showInformationMessage(
-        `${reasonNote}. Đã mở Diff View để bạn đối chiếu và áp dụng thủ công.`
+      const acceptChoice = await vscode.window.showInformationMessage(
+        `${reasonNote}. Xem Diff (đỏ = bỏ, xanh = sửa) và bấm Chấp nhận để thay thế vào ${fileContext.relative_path}.`,
+        'Chấp nhận thay thế',
+        'Để sau'
       );
+      if (acceptChoice === 'Chấp nhận thay thế') {
+        const freshDoc = await vscode.workspace.openTextDocument(originalUri);
+        const { replaceRange, replaceText } = this.buildMergedContentForRange(
+          freshDoc,
+          suggestedCode,
+          fileContext.start_line,
+          fileContext.end_line
+        );
+        const edit = new vscode.WorkspaceEdit();
+        edit.replace(freshDoc.uri, replaceRange, replaceText);
+        if (await vscode.workspace.applyEdit(edit)) {
+          await vscode.window.showTextDocument(freshDoc, { preview: false });
+          void vscode.window.showInformationMessage(
+            `Đã thay thế bản sửa vào ${fileContext.relative_path} (nhấn Ctrl+Z để hoàn tác).`
+          );
+        }
+      }
     } else {
       await vscode.window.showTextDocument(suggestedUri, { preview: false });
       void vscode.window.showWarningMessage(
@@ -1991,6 +2240,107 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       color: var(--vscode-testing-iconPassed, #3fb950);
       border-color: rgba(46, 160, 67, 0.5);
       font-weight: 600;
+    }
+
+    .accept-fix-btn {
+      background: rgba(46, 160, 67, 0.18);
+      color: var(--vscode-testing-iconPassed, #3fb950);
+      border: 1px solid rgba(46, 160, 67, 0.55);
+      border-radius: 4px;
+      padding: 2px 8px;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .accept-fix-btn:hover {
+      background: rgba(46, 160, 67, 0.32);
+    }
+
+    .fix-summary {
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      padding: 5px 8px 2px;
+      line-height: 1.4;
+    }
+
+    .rca-card {
+      margin: 6px 0 8px;
+      padding: 7px 9px;
+      border-radius: 6px;
+      background: var(--vscode-editorWidget-background, rgba(255, 255, 255, 0.03));
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.28));
+      border-left: 3px solid #f0b429;
+    }
+
+    .rca-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .rca-pill {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--vscode-editor-font-family, monospace);
+      line-height: 1.3;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+
+    .rca-pill-crash {
+      background: rgba(244, 67, 54, 0.14);
+      border: 1px solid rgba(244, 67, 54, 0.45);
+      color: #ff8a80;
+    }
+
+    .rca-pill-crash:hover {
+      background: rgba(244, 67, 54, 0.26);
+      border-color: rgba(244, 67, 54, 0.75);
+    }
+
+    .rca-pill-root {
+      background: rgba(240, 180, 41, 0.14);
+      border: 1px solid rgba(240, 180, 41, 0.45);
+      color: #ffd54f;
+    }
+
+    .rca-pill-root:hover {
+      background: rgba(240, 180, 41, 0.26);
+      border-color: rgba(240, 180, 41, 0.75);
+    }
+
+    .rca-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .rca-dot-crash {
+      background: #f44336;
+    }
+
+    .rca-dot-root {
+      background: #f0b429;
+    }
+
+    .rca-trace {
+      margin: 7px 0 0;
+      padding-left: 16px;
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      line-height: 1.45;
+    }
+
+    .rca-trace li + li {
+      margin-top: 2px;
     }
 
     /* 4. Special Mentor Blocks */
@@ -3001,7 +3351,35 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
             } else {
               let specialBlocks = '';
 
-              if (msg.suggestedCode !== null && msg.suggestedCode !== undefined) {
+              const fileFixes = Array.isArray(msg.suggestedFixes) ? msg.suggestedFixes : [];
+              if (fileFixes.length > 0) {
+                if (fileFixes.length > 1) {
+                  specialBlocks +=
+                    '<div class="msg-actions">' +
+                      '<button type="button" class="apply-btn" data-action="apply-all-file-fixes" data-message-id="' + escapeHtml(msg.id) + '">Mở Diff tất cả (' + fileFixes.length + ' file)</button>' +
+                    '</div>';
+                }
+                for (let fIdx = 0; fIdx < fileFixes.length; fIdx++) {
+                  const fix = fileFixes[fIdx];
+                  const label = escapeHtml(fix.relative_path) + ' (dòng ' + fix.start_line + '–' + fix.end_line + ')';
+                  const summaryHtml = fix.summary
+                    ? '<div class="fix-summary">' + escapeHtml(fix.summary) + '</div>'
+                    : '';
+                  specialBlocks +=
+                    '<div class="suggested-fix">' +
+                      '<div class="suggested-fix-header">' +
+                        '<span>' + label + '</span>' +
+                        '<div class="suggested-fix-actions">' +
+                          '<button type="button" class="copy-btn" data-copy-target="suggested">Sao chép</button>' +
+                          '<button type="button" class="apply-btn" data-action="apply-file-fix" data-message-id="' + escapeHtml(msg.id) + '" data-fix-index="' + fIdx + '">Xem Diff</button>' +
+                          '<button type="button" class="accept-fix-btn" data-action="accept-file-fix" data-message-id="' + escapeHtml(msg.id) + '" data-fix-index="' + fIdx + '">Chấp nhận sửa</button>' +
+                        '</div>' +
+                      '</div>' +
+                      summaryHtml +
+                      '<pre><code>' + escapeHtml(fix.code) + '</code></pre>' +
+                    '</div>';
+                }
+              } else if (msg.suggestedCode !== null && msg.suggestedCode !== undefined) {
                 specialBlocks +=
                   '<div class="suggested-fix">' +
                     '<div class="suggested-fix-header">' +
@@ -3056,6 +3434,43 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                 ? '<div class="used-docs-banner">Đã đối chiếu tài liệu cá nhân: ' + escapeHtml(usedDocs.join(', ')) + '</div>'
                 : '';
 
+              let rcaBanner = '';
+              const rca = msg.rootCauseAnalysis;
+              if (rca && (rca.crash_site || rca.root_cause)) {
+                let pills = '';
+                if (rca.crash_site) {
+                  const cs = rca.crash_site;
+                  pills +=
+                    '<button type="button" class="rca-pill rca-pill-crash" data-action="jump-location" data-loc="' +
+                    escapeHtml(JSON.stringify(cs)) +
+                    '" title="Nhảy tới dòng phát sinh lỗi (Crash Site)">' +
+                    '<span class="rca-dot rca-dot-crash"></span>' +
+                    '<span>Crash · ' + escapeHtml(cs.relative_path) + ':' + cs.start_line + '</span>' +
+                    '</button>';
+                }
+                if (rca.root_cause) {
+                  const rc = rca.root_cause;
+                  pills +=
+                    '<button type="button" class="rca-pill rca-pill-root" data-action="jump-location" data-loc="' +
+                    escapeHtml(JSON.stringify(rc)) +
+                    '" title="Nhảy tới dòng nguyên nhân gốc (Root Cause)">' +
+                    '<span class="rca-dot rca-dot-root"></span>' +
+                    '<span>Root Cause · ' + escapeHtml(rc.relative_path) + ':' + rc.start_line + '</span>' +
+                    '</button>';
+                }
+                let traceHtml = '';
+                if (Array.isArray(rca.data_flow_trace) && rca.data_flow_trace.length > 0) {
+                  traceHtml = '<ul class="rca-trace">' +
+                    rca.data_flow_trace.map(function (t) { return '<li>' + escapeHtml(t) + '</li>'; }).join('') +
+                    '</ul>';
+                }
+                rcaBanner =
+                  '<div class="rca-card">' +
+                    '<div class="rca-pills">' + pills + '</div>' +
+                    traceHtml +
+                  '</div>';
+              }
+
               html +=
                 '<article class="msg assistant">' +
                   '<div class="msg-header">' +
@@ -3063,6 +3478,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
                     '<span class="msg-level-tag">' + escapeHtml(LEVEL_LABELS[msg.level] || msg.level) + '</span>' +
                   '</div>' +
                   docsBanner +
+                  rcaBanner +
                   '<div class="msg-body">' + renderMarkdown(msg.answer) + '</div>' +
                   specialBlocks +
                 '</article>';
@@ -3437,6 +3853,45 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
             suggestedCode: suggestedCode,
             fileContext: matched ? matched.fileContext || null : null
           });
+          return;
+        }
+
+        const jumpBtn = target.closest('[data-action="jump-location"]');
+        if (jumpBtn) {
+          const rawLoc = jumpBtn.getAttribute('data-loc') || '';
+          try {
+            const parsedLoc = JSON.parse(rawLoc);
+            vscode.postMessage({ command: 'jumpToLocation', location: parsedLoc });
+          } catch (_err) {
+            // ignore malformed location
+          }
+          return;
+        }
+
+        const applyFileFixBtn = target.closest('[data-action="apply-file-fix"], [data-action="accept-file-fix"]');
+        if (applyFileFixBtn) {
+          const messageId = applyFileFixBtn.getAttribute('data-message-id') || '';
+          const fixIdx = Number(applyFileFixBtn.getAttribute('data-fix-index') || '-1');
+          const directAccept = applyFileFixBtn.getAttribute('data-action') === 'accept-file-fix';
+          const matched = (state.messages || []).find(function (m) {
+            return m && m.id === messageId;
+          });
+          const fix = matched && Array.isArray(matched.suggestedFixes) ? matched.suggestedFixes[fixIdx] : null;
+          if (fix) {
+            vscode.postMessage({ command: 'applyFileFix', fix: fix, directAccept: directAccept });
+          }
+          return;
+        }
+
+        const applyAllBtn = target.closest('[data-action="apply-all-file-fixes"]');
+        if (applyAllBtn) {
+          const messageId = applyAllBtn.getAttribute('data-message-id') || '';
+          const matched = (state.messages || []).find(function (m) {
+            return m && m.id === messageId;
+          });
+          if (matched && Array.isArray(matched.suggestedFixes) && matched.suggestedFixes.length > 0) {
+            vscode.postMessage({ command: 'applyAllFileFixes', fixes: matched.suggestedFixes });
+          }
           return;
         }
 

@@ -12,6 +12,7 @@ import {
 import { ClientIdentityService } from './services/clientIdentity';
 import { ContextCollector } from './services/contextCollector';
 import { DIFF_SCHEME, SuggestedCodeContentProvider } from './services/diffProvider';
+import { EditorHighlightManager } from './services/highlightManager';
 import { MockMentorService } from './services/mockMentorService';
 import { TerminalCaptureService } from './services/terminalCapture';
 
@@ -64,6 +65,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     () => clientIdentity.getClientId()
   );
   const diffProvider = new SuggestedCodeContentProvider();
+  const highlightManager = new EditorHighlightManager();
   const terminalCapture = new TerminalCaptureService(true);
   const setUseMockMode = async (enabled: boolean): Promise<void> => {
     const cfg = vscode.workspace.getConfiguration('aiCodingMentor');
@@ -107,13 +109,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     async () => {
       await setUseMockMode(false);
     },
-    terminalCapture
+    terminalCapture,
+    highlightManager
   );
   void sidebarProvider.refreshHealth();
 
   context.subscriptions.push(
     diffProvider,
+    highlightManager,
     terminalCapture,
+    vscode.window.onDidChangeVisibleTextEditors(() => {
+      highlightManager.refreshVisibleEditors();
+    }),
     terminalCapture.onDidChange(() => {
       sidebarProvider.refreshTerminalCapture();
     }),

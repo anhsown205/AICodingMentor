@@ -51,6 +51,7 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(
             os.environ,
             {
+                "LLM_PROVIDER": "ollama",
                 "OLLAMA_BASE_URL": "http://127.0.0.1:11434",
                 "OLLAMA_MODEL": "qwen2.5-coder:3b",
                 "AI_TIMEOUT_SECONDS": "22",
@@ -81,7 +82,7 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(
             os.environ,
-            {"OLLAMA_BASE_URL": "http://localhost:11434", "AI_TIMEOUT_SECONDS": "22"},
+            {"LLM_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://localhost:11434", "AI_TIMEOUT_SECONDS": "22"},
             clear=False,
         ), patch("app.ai.httpx.AsyncClient", return_value=client):
             result = await request_guidance(
@@ -98,7 +99,7 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
         client = AsyncMock()
         with patch.dict(
             os.environ,
-            {"OLLAMA_BASE_URL": "https://example.com:11434", "AI_TIMEOUT_SECONDS": "22"},
+            {"LLM_PROVIDER": "ollama", "OLLAMA_BASE_URL": "https://example.com:11434", "AI_TIMEOUT_SECONDS": "22"},
             clear=False,
         ), patch("app.ai.httpx.AsyncClient", return_value=client):
             with self.assertRaises(AIServiceError):
@@ -121,7 +122,7 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(
             os.environ,
-            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            {"LLM_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
             clear=False,
         ), patch("app.ai.httpx.AsyncClient", return_value=client):
             result = await request_guidance(
@@ -144,7 +145,7 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(
             os.environ,
-            {"OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
+            {"LLM_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://127.0.0.1:11434", "AI_TIMEOUT_SECONDS": "22"},
             clear=False,
         ), patch("app.ai.httpx.AsyncClient", return_value=client):
             result = await request_guidance(
@@ -170,7 +171,7 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(
             os.environ,
-            {"OLLAMA_BASE_URL": "http://host.docker.internal:11435", "AI_TIMEOUT_SECONDS": "22"},
+            {"LLM_PROVIDER": "ollama", "OLLAMA_BASE_URL": "http://host.docker.internal:11435", "AI_TIMEOUT_SECONDS": "22"},
             clear=False,
         ), patch("app.ai.httpx.AsyncClient", return_value=client):
             with self.assertRaises(AIServiceError) as ctx:

@@ -29,6 +29,14 @@ class HistoryMessage(BaseModel):
     hint_level: HintLevel | None = None
 
 
+class RelatedCodeContext(BaseModel):
+    relative_path: str
+    start_line: LineNumber
+    end_line: LineNumber
+    reason: str = "related"
+    code: str = ""
+
+
 class DiagnoseRequest(BaseModel):
     request_id: RequestId
     session_id: RequestId
@@ -42,6 +50,7 @@ class DiagnoseRequest(BaseModel):
     code_snippet: str | None = None
     relative_path: str | None = None
     line_offset: LineNumber | None = None
+    related_contexts: list[RelatedCodeContext] = Field(default_factory=list, max_length=8)
     language: str | None = "plaintext"
     parsed_error: ParsedError | None = None
     raw_diagnostics: list[dict] = Field(default_factory=list)
@@ -82,6 +91,29 @@ class ErrorDetails(BaseModel):
     message: str
 
 
+class CodeLocation(BaseModel):
+    relative_path: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    symbol: str | None = None
+    summary: str = ""
+
+
+class RootCauseAnalysis(BaseModel):
+    crash_site: CodeLocation | None = None
+    root_cause: CodeLocation | None = None
+    data_flow_trace: list[str] = Field(default_factory=list)
+    fix_location: CodeLocation | None = None
+
+
+class SuggestedFileFix(BaseModel):
+    relative_path: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    summary: str = ""
+    code: str
+
+
 class DiagnoseResponse(BaseModel):
     request_id: RequestId
     session_id: RequestId
@@ -90,15 +122,17 @@ class DiagnoseResponse(BaseModel):
     level: HintLevel
     answer: Annotated[str, Field(min_length=1)]
     suggested_code: str | None
+    suggested_fixes: list[SuggestedFileFix] = Field(default_factory=list)
     references: list[Reference]
     confidence: ConfidenceReport
     validation: ValidationReport
+    root_cause_analysis: RootCauseAnalysis | None = None
     error: None = None
 
     @model_validator(mode="after")
     def protect_lower_levels(self):
-        if self.level != "Level 3" and self.suggested_code is not None:
-            raise ValueError("suggested_code phải là null ở Level 1–2.")
+        if self.level != "Level 3" and (self.suggested_code is not None or self.suggested_fixes):
+            raise ValueError("suggested_code và suggested_fixes phải rỗng ở Level 1–2.")
         if self.level != self.hint_level:
             raise ValueError("level phải khớp với hint_level trong request.")
         return self

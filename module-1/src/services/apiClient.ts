@@ -1,14 +1,17 @@
 import {
   AnalyzeDebugRequest,
   BackendHealthStatus,
+  CodeLocation,
   DebugAnalyzeResponse,
   DocumentListResponse,
   PedagogicalLevel,
   ReferenceItem,
+  RootCauseAnalysis,
   SessionDetailResponse,
   SessionHistoryMessage,
   SessionListResponse,
   SessionSummary,
+  SuggestedFileFix,
   UserDocumentItem,
 } from '../types/contract';
 import { MockMentorService } from './mockMentorService';
@@ -908,6 +911,81 @@ export class MentorApiClient {
       }));
   }
 
+  private normalizeCodeLocation(raw: unknown): CodeLocation | null {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const obj = raw as Record<string, unknown>;
+    const relPath = typeof obj.relative_path === 'string' ? obj.relative_path.trim() : '';
+    const startLine = Number(obj.start_line);
+    const endLine = Number(obj.end_line ?? obj.start_line);
+    if (!relPath || !Number.isFinite(startLine) || startLine < 1) {
+      return null;
+    }
+    return {
+      relative_path: relPath,
+      start_line: Math.floor(startLine),
+      end_line: Math.max(Math.floor(startLine), Number.isFinite(endLine) ? Math.floor(endLine) : Math.floor(startLine)),
+      symbol: typeof obj.symbol === 'string' && obj.symbol.trim() ? obj.symbol.trim() : null,
+      summary: typeof obj.summary === 'string' ? obj.summary : '',
+    };
+  }
+
+  private normalizeRootCauseAnalysis(raw: unknown): RootCauseAnalysis | null {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const obj = raw as Record<string, unknown>;
+    const crashSite = this.normalizeCodeLocation(obj.crash_site);
+    const rootCause = this.normalizeCodeLocation(obj.root_cause);
+    const fixLocation = this.normalizeCodeLocation(obj.fix_location);
+    const trace = Array.isArray(obj.data_flow_trace)
+      ? obj.data_flow_trace.map((step) => String(step ?? '').trim()).filter(Boolean)
+      : [];
+    if (!crashSite && !rootCause && !fixLocation && trace.length === 0) {
+      return null;
+    }
+    return {
+      crash_site: crashSite,
+      root_cause: rootCause,
+      data_flow_trace: trace,
+      fix_location: fixLocation,
+    };
+  }
+
+  private normalizeSuggestedFixes(raw: unknown, level: PedagogicalLevel): SuggestedFileFix[] {
+    if (level !== 'SOLUTION' || !Array.isArray(raw)) {
+      return [];
+    }
+    const items: SuggestedFileFix[] = [];
+    for (const entry of raw) {
+      if (!entry || typeof entry !== 'object') {
+        continue;
+      }
+      const obj = entry as Record<string, unknown>;
+      const relPath = typeof obj.relative_path === 'string' ? obj.relative_path.trim() : '';
+      const code = typeof obj.code === 'string' ? obj.code : '';
+      const startLine = Number(obj.start_line ?? 1);
+      const endLine = Number(obj.end_line ?? startLine);
+      if (!relPath || !code.trim()) {
+        continue;
+      }
+      const safeStart = Number.isFinite(startLine) && startLine >= 1 ? Math.floor(startLine) : 1;
+      const safeEnd = Math.max(
+        safeStart,
+        Number.isFinite(endLine) && endLine >= 1 ? Math.floor(endLine) : safeStart
+      );
+      items.push({
+        relative_path: relPath,
+        start_line: safeStart,
+        end_line: safeEnd,
+        summary: typeof obj.summary === 'string' ? obj.summary : '',
+        code,
+      });
+    }
+    return items;
+  }
+
   private normalizeAnalyzeResponse(
     raw: DebugAnalyzeResponse,
     fallbackLevel: PedagogicalLevel
@@ -917,6 +995,7 @@ export class MentorApiClient {
       level === 'SOLUTION' && typeof raw.suggested_code === 'string'
         ? raw.suggested_code
         : null;
+    const suggestedFixes = this.normalizeSuggestedFixes(raw.suggested_fixes, level);
 
     return {
       request_id: raw.request_id,
@@ -925,7 +1004,9 @@ export class MentorApiClient {
       level,
       answer: raw.answer,
       suggested_code: suggestedCode,
+      suggested_fixes: suggestedFixes,
       references: this.normalizeReferences(raw.references),
+      root_cause_analysis: this.normalizeRootCauseAnalysis(raw.root_cause_analysis),
       analysis_mode: raw.analysis_mode === 'BUSINESS_DOCS' ? 'BUSINESS_DOCS' : 'STANDARD',
       used_user_docs: Array.isArray(raw.used_user_docs)
         ? raw.used_user_docs.map((item) => String(item))

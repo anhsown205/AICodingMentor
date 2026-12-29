@@ -15,6 +15,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.env_cache import load_env_config
+from app.schemas import RootCauseAnalysis, SuggestedFileFix
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
@@ -101,10 +102,12 @@ class HintDraft(BaseModel):
 
     steps: list[str]
     reference_ids: list[str] = Field(default_factory=list)
+    root_cause_analysis: RootCauseAnalysis | None = None
 
 
 class FixDraft(HintDraft):
     suggested_code: str | None
+    suggested_fixes: list[SuggestedFileFix] = Field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -371,11 +374,14 @@ async def request_guidance(
     provider_name = _provider_label(cfg)
     base_instructions = instructions
     if cfg.provider == "openai_compatible":
-        schema_keys = '"steps", "reference_ids"' + (', "suggested_code"' if allow_code else "")
+        schema_keys = '"steps", "reference_ids", "root_cause_analysis"' + (
+            ', "suggested_code", "suggested_fixes"' if allow_code else ""
+        )
         base_instructions = (
             f"{instructions}\n"
             f"BẮT BUỘC trả về JSON hợp lệ duy nhất khớp chính xác các khóa ({schema_keys}); "
-            f"mảng steps có đúng {step_count} phần tử chuỗi không rỗng."
+            f"mảng steps có đúng {step_count} phần tử chuỗi không rỗng; "
+            f"root_cause_analysis chứa crash_site, root_cause, data_flow_trace, fix_location (hoặc null nếu thiếu căn cứ)."
         )
 
     base_messages = [
@@ -399,7 +405,7 @@ async def request_guidance(
             "model": cfg.model,
             "messages": list(base_messages),
             "temperature": 0.1,
-            "max_tokens": num_predict,
+            "max_tokens": max(num_predict, 1024),
             "stream": False,
             "response_format": {
                 "type": "json_schema",

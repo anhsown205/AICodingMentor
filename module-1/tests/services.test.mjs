@@ -1437,3 +1437,47 @@ test('MentorSidebarProvider avoids stale MOCK MODE startup when useMockMode=fals
   assert.equal(useMockMode, false);
   assert.equal(posted.filter((m) => m.type === 'healthUpdate').at(-1)?.health?.status, 'healthy');
 });
+
+test('Smart Context helpers parse stack traces, focus large files around line 900, and prioritize anchor identifiers', () => {
+  const {
+    parseStackTraceLocations,
+    computeFocusedWindow,
+    extractCandidateIdentifiers,
+    parseLocalImportModules,
+  } = loadTsModule('src/services/contextCollector.ts', { vscode: createVscodeMock() });
+
+  const frames = parseStackTraceLocations(
+    [
+      'Traceback (most recent call last):',
+      '  File "src/app.py", line 900, in process_order',
+      '  File "src/discount.py", line 200, in calculate_discount',
+      'ZeroDivisionError: division by zero',
+    ].join('\n')
+  );
+  assert.deepEqual(frames, [
+    { filePath: 'src/app.py', line: 900 },
+    { filePath: 'src/discount.py', line: 200 },
+  ]);
+
+  const focusedEnclosing = computeFocusedWindow(1200, 900, 300, 885, 920);
+  assert.deepEqual(focusedEnclosing, { startLine: 882, endLine: 923 });
+
+  const focusedFallback = computeFocusedWindow(1200, 900, 300);
+  assert.deepEqual(focusedFallback, { startLine: 860, endLine: 940 });
+
+  const idents = extractCandidateIdentifiers(
+    [
+      'def process_order(order_items):',
+      '    discount = calculate_discount(order_items)',
+      '    return final_total(order_items, discount)',
+    ],
+    1,
+    5
+  );
+  assert.equal(idents[0].name, 'calculate_discount');
+  assert.ok(idents.some((item) => item.name === 'final_total'));
+  assert.deepEqual(
+    parseLocalImportModules("from pkg.file_c import get_rate\nimport helper\nimport { x } from './utils'"),
+    ['pkg.file_c', 'helper', './utils']
+  );
+});

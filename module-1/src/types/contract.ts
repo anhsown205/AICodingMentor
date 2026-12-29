@@ -34,6 +34,14 @@ export interface FileContext {
   document_version: number;
 }
 
+export interface RelatedCodeContext {
+  relative_path: string;
+  start_line: number;
+  end_line: number;
+  reason: string;
+  code: string;
+}
+
 export interface AnalyzeDebugRequest {
   request_id: string;
   session_id: string | null;
@@ -44,6 +52,7 @@ export interface AnalyzeDebugRequest {
   diagnostics: DiagnosticItem[];
   terminal_log: string | null;
   file_context: FileContext;
+  related_contexts?: RelatedCodeContext[];
   use_user_docs?: boolean;
   analysis_mode?: AnalysisMode;
   selected_document_ids?: string[];
@@ -60,6 +69,29 @@ export interface ApiErrorPayload {
   message?: string;
 }
 
+export interface CodeLocation {
+  relative_path: string;
+  start_line: number;
+  end_line: number;
+  symbol?: string | null;
+  summary?: string;
+}
+
+export interface RootCauseAnalysis {
+  crash_site?: CodeLocation | null;
+  root_cause?: CodeLocation | null;
+  data_flow_trace?: string[];
+  fix_location?: CodeLocation | null;
+}
+
+export interface SuggestedFileFix {
+  relative_path: string;
+  start_line: number;
+  end_line: number;
+  summary?: string;
+  code: string;
+}
+
 export interface DebugAnalyzeResponse {
   request_id: string;
   session_id: string;
@@ -67,7 +99,9 @@ export interface DebugAnalyzeResponse {
   level: PedagogicalLevel;
   answer: string;
   suggested_code: string | null;
+  suggested_fixes?: SuggestedFileFix[];
   references: ReferenceItem[];
+  root_cause_analysis?: RootCauseAnalysis | null;
   analysis_mode?: ResolvedAnalysisMode;
   used_user_docs?: string[];
   error: ApiErrorPayload | string | null;

@@ -31,6 +31,8 @@ from app.schemas import (
     DiagnoseResponse,
     HintLevel,
     Reference,
+    RootCauseAnalysis,
+    SuggestedFileFix,
     ValidationCheck,
     ValidationReport,
 )
@@ -51,6 +53,26 @@ def _estimate_num_predict(level: HintLevel, source_code: str) -> int:
     if level == "Level 2":
         return 600
     return max(1600, min(4096, 800 + len(source_code) // 2))
+
+
+def _sanitize_root_cause_for_level(
+    rca: RootCauseAnalysis | None,
+    level: HintLevel,
+) -> RootCauseAnalysis | None:
+    if rca is None:
+        return None
+    if level == "Level 1":
+        if rca.crash_site is None:
+            return None
+        return RootCauseAnalysis(
+            crash_site=rca.crash_site.model_copy(update={"symbol": None}),
+            root_cause=None,
+            data_flow_trace=[],
+            fix_location=None,
+        )
+    if level == "Level 2":
+        return rca.model_copy(update={"fix_location": None})
+    return rca
 
 
 @asynccontextmanager
@@ -180,6 +202,8 @@ def _confidence_report(
         evidence.append(f"Có {len(request.raw_diagnostics)} diagnostic từ IDE.")
     if request.terminal_log:
         evidence.append("Có terminal log để đối chiếu.")
+    if request.related_contexts:
+        evidence.append(f"Có {len(request.related_contexts)} đoạn ngữ cảnh liên quan (định nghĩa/stack frame) để đối chiếu.")
     if request.execution_trace:
         evidence.append("Có execution trace từ môi trường chạy để đối chiếu hành vi runtime.")
     if request.analysis_mode == "BUSINESS_DOCS" and request.user_doc_names:
@@ -449,7 +473,14 @@ async def diagnose(
                     "CẤM TUYỆT ĐỐI ở Level 2: KHÔNG dùng dấu backtick (`), KHÔNG dùng ``` hoặc code block, KHÔNG viết code sửa hay biểu thức thay thế. Giải thích hoàn toàn bằng lời thường 3 bước riêng biệt. "
                     'Ví dụ hợp lệ cho Level 2: {"steps": ["Chương trình gặp lỗi vượt giới hạn chỉ số tại vòng lặp duyệt danh sách.", "Nguyên nhân là cận trên của vòng lặp cộng thêm một nên ở lượt cuối chỉ số bằng đúng độ dài danh sách.", "Hãy thử in giá trị chỉ số ở từng lượt lặp và kiểm tra thêm trường hợp danh sách rỗng."], "reference_ids": ["REF-1"]}.'
                     if level == "Level 2"
-                    else "Ở Level 3: đặt toàn bộ code_snippet đã sửa trong suggested_code dạng code thuần túy (không bọc ```, không thêm số dòng). Mỗi bước trong steps chỉ viết 1–2 câu ngắn gọn, không tự đánh số 1./2./3. trong nội dung bước; bước 4 (Kiểm chứng) mô tả các ca test biên bằng lời thường."
+                    else (
+                        "Ở Level 3: nếu nguyên nhân gốc ([ROOT CAUSE]) nằm trong một file/khối thuộc `related_contexts` (ví dụ File B hoặc File C khác với `code_snippet` ở File A), "
+                        "TUYỆT ĐỐI KHÔNG sửa chống chế ở File A; đặt toàn bộ đoạn mã đã sửa của ĐÚNG khối/file chứa [ROOT CAUSE] vào `suggested_code` (code thuần túy, không bọc ```, không thêm số dòng) "
+                        "và đặt `root_cause_analysis.fix_location` trỏ chính xác về file [ROOT CAUSE] đó. "
+                        "ĐẶC BIỆT: nếu cần sửa ĐỒNG BỘ NHIỀU FILE để File A chạy được hoàn chỉnh (ví dụ sửa [ROOT CAUSE] ở File C VÀ đồng bộ chữ ký/lời gọi/lỗi liên quan ở File B và/hoặc File A), "
+                        "hãy điền đầy đủ từng file cần sửa vào mảng `suggested_fixes` theo thứ tự ưu tiên (File C gốc trước, rồi File B, File A), mỗi phần tử gồm `relative_path`, `start_line`, `end_line`, `summary`, `code` thuần túy hợp lệ cú pháp. "
+                        "Mỗi bước trong steps chỉ viết 1–2 câu ngắn gọn, không tự đánh số 1./2./3.; bước 4 (Kiểm chứng) mô tả các ca test biên bằng lời thường."
+                    )
                 )
             )
         business_doc_instruction = (
@@ -478,6 +509,16 @@ async def diagnose(
                     else "Không có chunk RAG nào; trả reference_ids là []."
                 ),
                 "Mỗi phần tử trong steps phải bám sát lỗi, vị trí dòng (tính từ line_offset) và bằng chứng trong parsed_error/terminal_log; không lặp lại cùng một câu giữa các bước.",
+                "Điền `root_cause_analysis` với tọa độ dòng 1-based chính xác (`relative_path`, `start_line`, `end_line`, `symbol`, `summary`): `crash_site` là dòng ném lỗi/biểu hiện lỗi, `root_cause` là dòng đầu tiên gán sai giá trị hoặc phá vỡ invariant, `data_flow_trace` là mảng các bước truy vết ngược từ root_cause tới crash_site, và `fix_location` (chỉ Level 3) là vị trí đặt bản sửa tại đúng root_cause (cấm vá chống chế tại crash_site). Nếu chưa đủ căn cứ cho một trường thì đặt null.",
+                *(
+                    [
+                        "Request có kèm `related_contexts` (định nghĩa hàm/biến tầng 1 `definition_of:`, tầng 2 `hop2_definition_of:` / `hop2_import_of:`, hoặc `stack_frame` từ các file khác trong workspace). "
+                        "Hãy truy vết ngược xuyên suốt tất cả các tầng trong `related_contexts` (ví dụ File A → File B → File C) để tìm đúng [ROOT CAUSE] sâu nhất, KHÔNG dừng nửa chừng ở File A hay File B nếu giá trị sai thực sự được sinh ra ở File C. "
+                        "Khi giải thích và điền `root_cause_analysis`, ghi chính xác `relative_path` và khoảng dòng của từng file."
+                    ]
+                    if request.related_contexts
+                    else []
+                ),
                 "Phân loại lỗi theo bằng chứng (cú pháp, biên dịch, runtime, logic, tích hợp, chất lượng) và phân biệt quan sát với giả thuyết.",
                 f"Mức yêu cầu là {level}. {level_policy.instructions}",
                 *(f"{number}. {step.title} — {step.instruction}" for number, step in enumerate(level_policy.steps, 1)),
@@ -548,6 +589,20 @@ async def diagnose(
     draft.reference_ids = valid_reference_ids
 
     suggested_code = draft.suggested_code if isinstance(draft, FixDraft) else None
+    raw_fixes: list[SuggestedFileFix] = list(draft.suggested_fixes) if isinstance(draft, FixDraft) else []
+    validated_fixes: list[SuggestedFileFix] = []
+    for fix in raw_fixes[:6]:
+        if not fix.code or not fix.code.strip():
+            continue
+        if static_analysis["supported"]:
+            fix_check = validate_suggested_code(request.language, fix.code)
+            if not fix_check["syntax_valid"]:
+                warnings.append(f"Đã bỏ đề xuất code không hợp lệ cú pháp cho {fix.relative_path}.")
+                continue
+        validated_fixes.append(fix)
+    if suggested_code is None and validated_fixes:
+        suggested_code = validated_fixes[0].code
+
     suggested_status: str = "skipped"
     if suggested_code is not None:
         if not suggested_code.strip() or not static_analysis["supported"]:
@@ -582,6 +637,7 @@ async def diagnose(
     user_doc_chunks_used = sum(
         1 for chunk in retrieved if chunk["chunk_id"] in draft.reference_ids and chunk["metadata"].get("scope") == "USER"
     )
+    rca = _sanitize_root_cause_for_level(draft.root_cause_analysis, level)
     response = DiagnoseResponse(
         request_id=request.request_id,
         session_id=request.session_id,
@@ -589,6 +645,7 @@ async def diagnose(
         level=level,
         answer=answer,
         suggested_code=suggested_code,
+        suggested_fixes=validated_fixes if level == "Level 3" else [],
         references=references,
         confidence=_confidence_report(
             request,
@@ -596,6 +653,7 @@ async def diagnose(
             user_doc_chunks_used=user_doc_chunks_used,
         ),
         validation=validation,
+        root_cause_analysis=rca,
     )
     logger.info(
         "diagnosis_completed request_id=%s level=%s ast_supported=%s rag_references=%s elapsed_ms=%s",

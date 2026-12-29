@@ -59,6 +59,23 @@ class FileContext(BaseModel):
         return value
 
 
+class RelatedCodeContext(BaseModel):
+    relative_path: str = Field(min_length=1, max_length=400)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    reason: str = Field(default="related", max_length=120)
+    code: str = Field(default="", max_length=12000)
+
+    @field_validator("relative_path")
+    @classmethod
+    def require_safe_relative_path(cls, value: str) -> str:
+        if PurePath(value).is_absolute() or PureWindowsPath(value).is_absolute():
+            raise ValueError("relative_path phải là đường dẫn tương đối.")
+        if ".." in PurePath(value).parts or ".." in PureWindowsPath(value).parts:
+            raise ValueError("relative_path không được thoát khỏi workspace.")
+        return value
+
+
 class DebugAnalyzeRequest(BaseModel):
     request_id: UUID
     session_id: UUID | None = None
@@ -69,6 +86,7 @@ class DebugAnalyzeRequest(BaseModel):
     diagnostics: list[DiagnosticItem] = Field(default_factory=list)
     terminal_log: str | None = None
     file_context: FileContext | None = None
+    related_contexts: list[RelatedCodeContext] = Field(default_factory=list, max_length=8)
     use_user_docs: bool = True
     analysis_mode: AnalysisMode = "AUTO"
     selected_document_ids: list[UUID] = Field(default_factory=list, max_length=20)
@@ -131,6 +149,29 @@ class ValidationReport(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class CodeLocation(BaseModel):
+    relative_path: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    symbol: str | None = None
+    summary: str = ""
+
+
+class RootCauseAnalysis(BaseModel):
+    crash_site: CodeLocation | None = None
+    root_cause: CodeLocation | None = None
+    data_flow_trace: list[str] = Field(default_factory=list)
+    fix_location: CodeLocation | None = None
+
+
+class SuggestedFileFix(BaseModel):
+    relative_path: str
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+    summary: str = ""
+    code: str
+
+
 class Contract2DiagnoseResponse(BaseModel):
     request_id: UUID
     session_id: UUID
@@ -139,17 +180,19 @@ class Contract2DiagnoseResponse(BaseModel):
     level: HintLevel
     answer: str = Field(min_length=1)
     suggested_code: str | None
+    suggested_fixes: list[SuggestedFileFix] = Field(default_factory=list)
     references: list[ReferenceItem] = Field(default_factory=list)
     confidence: ConfidenceReport
     validation: ValidationReport
+    root_cause_analysis: RootCauseAnalysis | None = None
     error: None = None
 
     @model_validator(mode="after")
     def enforce_response_level(self) -> "Contract2DiagnoseResponse":
         if self.level != self.hint_level:
             raise ValueError("AI Engine level không khớp hint_level.")
-        if self.level != "Level 3" and self.suggested_code is not None:
-            raise ValueError("AI Engine không được trả suggested_code ở Level 1–2.")
+        if self.level != "Level 3" and (self.suggested_code is not None or self.suggested_fixes):
+            raise ValueError("AI Engine không được trả suggested_code/suggested_fixes ở Level 1–2.")
         return self
 
 
@@ -161,9 +204,11 @@ class DebugAnalyzeResponse(BaseModel):
     hint_level: HintLevel | None = None
     answer: str
     suggested_code: str | None = None
+    suggested_fixes: list[SuggestedFileFix] = Field(default_factory=list)
     references: list[ReferenceItem] = Field(default_factory=list)
     confidence: ConfidenceReport | None = None
     validation: ValidationReport | None = None
+    root_cause_analysis: RootCauseAnalysis | None = None
     analysis_mode: ResolvedAnalysisMode = "STANDARD"
     used_user_docs: list[str] = Field(default_factory=list)
     error: ErrorDetail | None = None
@@ -194,6 +239,7 @@ class Contract2DiagnoseRequest(BaseModel):
     code_snippet: str = ""
     relative_path: str | None = None
     line_offset: int = 1
+    related_contexts: list[RelatedCodeContext] = Field(default_factory=list, max_length=8)
     language: str = "plaintext"
     hint_level: HintLevel = "Level 1"
     parsed_error: ParsedError | None = None

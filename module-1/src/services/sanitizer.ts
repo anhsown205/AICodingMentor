@@ -19,7 +19,7 @@ const LOG_START_OR_FRAME_REGEX =
 const LOG_CONTINUATION_REGEX =
   /^(?:\s+|\.\.\.\s+\d+\s+more\b|\^+|~+|\s*\|)/;
 
-function redactSecrets(text: string): string {
+export function redactSecrets(text: string): string {
   return text
     .replace(DB_CONNECTION_STRING_REGEX, '[REDACTED]')
     .replace(BEARER_TOKEN_REGEX, '$1[REDACTED]')

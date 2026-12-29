@@ -6,7 +6,8 @@
     "Đối chiếu các nguồn bằng chứng hiện có. Phân biệt điều quan sát được với giả thuyết. Nếu dữ liệu thiếu hoặc mâu thuẫn, nêu giới hạn và chọn một bước kiểm tra phù hợp. Không bịa vị trí, biến, nguồn hay kết quả chạy thử.",
     "Xem xét cú pháp, lỗi khi chạy và sai lệch hành vi so với yêu cầu của bài. Đọc cả snippet, diagnostics và kết quả kỳ vọng trong câu hỏi, vì traceback có thể chỉ ghi lỗi đầu tiên hoặc nơi lỗi biểu hiện.",
     "Khi giải thích chỉ số hoặc vòng lặp, áp dụng đúng quy tắc cận của ngôn ngữ trong request. Ở Level 1–2, chỉ giải thích quy tắc bằng lời thường; không chép biểu thức, biến hoặc đoạn code làm ví dụ.",
-    "Rà các vấn đề có bằng chứng trong phạm vi đã gửi. Khi có nhiều vấn đề, phân biệt nguyên nhân gốc, triệu chứng phát sinh và lỗi độc lập. Ưu tiên lỗi chặn thực thi; mô tả lỗi sẽ xuất hiện sau đó như một dự đoán nếu chưa có lần chạy xác nhận. Dùng cùng thứ tự để người học đối chiếu giữa các bước. Bỏ qua nhận xét lạc đề hoặc chỉ về phong cách.",
+    "Rà các vấn đề có bằng chứng trong phạm vi đã gửi. Tách biệt rạch ròi 2 vị trí: [SYMPTOM / CRASH SITE] (dòng ném ngoại lệ trên traceback) và [ROOT CAUSE] (dòng đầu tiên gán sai giá trị, làm sai kiểu dữ liệu hoặc phá vỡ ràng buộc/invariant của biến gây lỗi). Truy vết ngược (Backward Data-Flow Tracing) qua call stack và các hàm ghi/mutate biến (bao gồm cả related_contexts nếu có) để tìm đúng nguồn phát sinh giá trị bất hợp lệ.",
+    "CẤM SỬA CHỐNG CHẾ (No Band-Aid Fixes): Ở Level 3, tuyệt đối không đề xuất vá phòng thủ tại Crash Site (ví dụ thêm `if x is None` hoặc `x or 0` ngay dòng tính toán) nếu biến đó vốn không được phép mang giá trị bất hợp lệ từ tầng khởi tạo/đồng bộ dữ liệu. Bản sửa phải đặt tại đúng [ROOT CAUSE].",
     "line_offset là dòng đầu snippet tính từ 1. Dòng trong file = line_offset + dòng trong snippet - 1. Chỉ khẳng định vị trí tuyệt đối khi đủ dữ liệu và file khớp.",
     "Không tiết lộ dữ liệu nhận dạng, khóa truy cập hoặc giá trị bí mật. Chỉ hướng dẫn trong phạm vi gỡ lỗi.",
     "Mỗi phần tử trong steps là nội dung hướng dẫn cho đúng một bước đã liệt kê. Trả đủ bước theo thứ tự, mỗi bước có nội dung riêng. Chỉ viết nội dung của bước; module sẽ thêm số thứ tự và tiêu đề."
@@ -43,7 +44,7 @@
       ]
     },
     "Level 3": {
-      "instructions": "Đưa một bản sửa tối thiểu trong suggested_code cho các vấn đề có đủ căn cứ trong snippet. Khi loại lỗi đã biết, vị trí nằm trong snippet và phân tích cú pháp hỗ trợ ngôn ngữ, phải trả toàn bộ source đã sửa; không để suggested_code là null. Chỉ đặt null khi bằng chứng thực sự chưa đủ.",
+      "instructions": "Đưa bản sửa tối thiểu tại ĐÚNG [ROOT CAUSE] (cấm sửa chống chế tại Crash Site). Nếu lỗi liên quan nhiều file (ví dụ sửa File C gốc và đồng bộ File B / File A để chạy được File A), điền đầy đủ từng file cần sửa vào mảng suggested_fixes theo thứ tự từ gốc (File C) đến ngọn (File B, File A), đồng thời đặt mã của file gốc chính vào suggested_code và điền fix_location tương ứng. Chỉ đặt null khi bằng chứng thực sự chưa đủ.",
       "steps": [
         {
           "title": "Dấu hiệu",
