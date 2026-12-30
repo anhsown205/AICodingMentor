@@ -13,12 +13,21 @@ router = APIRouter(
 )
 
 
+class LlmFallbackItem(BaseModel):
+    provider: str = Field(min_length=1, max_length=40)
+    base_url: str = Field(min_length=1, max_length=500)
+    model: str = Field(min_length=1, max_length=150)
+    api_key: str | None = Field(default=None, max_length=500)
+    allow_remote: bool = False
+
+
 class LlmConfigUpdateRequest(BaseModel):
     provider: str = Field(min_length=1, max_length=40)
     base_url: str = Field(min_length=1, max_length=500)
     model: str = Field(min_length=1, max_length=150)
     api_key: str | None = Field(default=None, max_length=500)
     allow_remote: bool = False
+    fallbacks: list[LlmFallbackItem] | None = None
 
 
 def _internal_headers() -> dict[str, str]:

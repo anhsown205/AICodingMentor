@@ -7,6 +7,7 @@ from app.ai import (
     AIServiceError,
     FixDraft,
     HintDraft,
+    MultiLevelDraft,
     _acquire_http_client,
     _is_loopback_url,
     _retry_delay_seconds,
@@ -14,6 +15,7 @@ from app.ai import (
     close_http_client,
     init_http_client,
     request_guidance,
+    request_multilevel_guidance,
 )
 from app.env_cache import clear_env_cache, load_env_config
 
@@ -348,6 +350,87 @@ class RequestGuidanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first["SAMPLE_KEY"], "from_file")
             self.assertEqual(second["SAMPLE_KEY"], "from_file")
             self.assertEqual(overridden["SAMPLE_KEY"], "from_env")
+
+    async def test_request_guidance_falls_back_to_alternate_groq_model_on_429(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.post.side_effect = [
+            FakeResponse("", status_code=429),
+            FakeResponse(
+                "",
+                json_data={"choices": [{"message": {"content": json.dumps({"steps": ["Đã chuyển model dự phòng"], "reference_ids": []})}}]},
+            ),
+        ]
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_PROVIDER": "openai_compatible",
+                "LLM_BASE_URL": "https://api.groq.com/openai/v1",
+                "LLM_MODEL": "qwen/qwen3.8-27b",
+                "LLM_API_KEY": "gsk-test-key",
+                "AI_TIMEOUT_SECONDS": "22",
+            },
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            result = await request_guidance(
+                '{"message":"test"}',
+                "Hướng dẫn ngắn gọn.",
+                step_count=1,
+                allow_code=False,
+                available_reference_ids=[],
+            )
+
+        self.assertEqual(result.steps, ["Đã chuyển model dự phòng"])
+        self.assertEqual(client.post.await_count, 2)
+        first_model = client.post.await_args_list[0].kwargs["json"]["model"]
+        second_model = client.post.await_args_list[1].kwargs["json"]["model"]
+        self.assertEqual(first_model, "qwen/qwen3.8-27b")
+        self.assertNotEqual(second_model, first_model)
+
+    async def test_request_multilevel_guidance_returns_all_three_levels_in_one_call(self):
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        bundle_json = json.dumps(
+            {
+                "level_1_steps": ["Gợi ý 1", "Gợi ý 2"],
+                "level_2_steps": ["Giải thích 1", "Giải thích 2", "Giải thích 3"],
+                "level_3_steps": ["Dấu hiệu", "Nguyên nhân", "Hướng sửa", "Kiểm chứng"],
+                "reference_ids": [],
+                "root_cause_analysis": None,
+                "suggested_code": "return 0.1",
+                "suggested_fixes": [],
+            }
+        )
+        client.post.return_value = FakeResponse(
+            "",
+            json_data={"choices": [{"message": {"content": bundle_json}}]},
+        )
+
+        with patch.dict(
+            os.environ,
+            {
+                "LLM_PROVIDER": "openai_compatible",
+                "LLM_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "LLM_MODEL": "gemini-3.5-flash-lite",
+                "LLM_API_KEY": "AIza-test",
+                "AI_TIMEOUT_SECONDS": "22",
+            },
+            clear=False,
+        ), patch("app.ai.httpx.AsyncClient", return_value=client):
+            result = await request_multilevel_guidance(
+                '{"message":"test"}',
+                "Sinh 3 cấp độ.",
+                level_step_counts=(2, 3, 4),
+                available_reference_ids=[],
+            )
+
+        self.assertIsInstance(result, MultiLevelDraft)
+        self.assertEqual(len(result.level_1_steps), 2)
+        self.assertEqual(len(result.level_2_steps), 3)
+        self.assertEqual(len(result.level_3_steps), 4)
+        self.assertEqual(result.suggested_code, "return 0.1")
+        client.post.assert_awaited_once()
 
 
 if __name__ == "__main__":

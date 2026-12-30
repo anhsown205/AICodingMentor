@@ -18,7 +18,7 @@ from app.ai import (
     init_http_client,
     save_runtime_llm_config,
 )
-from app.diagnosis import diagnose
+from app.diagnosis import clear_diagnosis_cache, diagnose
 from app.rag import RagUnavailableError, rag_service
 from app.routers import rag
 from app.schemas import DiagnoseRequest, DiagnoseResponse, ErrorDetails, ErrorResponse, RequestId
@@ -219,12 +219,21 @@ async def diagnose_code_stream(
     )
 
 
+class LlmFallbackItem(BaseModel):
+    provider: str = Field(min_length=1, max_length=40)
+    base_url: str = Field(min_length=1, max_length=500)
+    model: str = Field(min_length=1, max_length=150)
+    api_key: str | None = Field(default=None, max_length=500)
+    allow_remote: bool = False
+
+
 class LlmConfigUpdateRequest(BaseModel):
     provider: str = Field(min_length=1, max_length=40)
     base_url: str = Field(min_length=1, max_length=500)
     model: str = Field(min_length=1, max_length=150)
     api_key: str | None = Field(default=None, max_length=500)
     allow_remote: bool = False
+    fallbacks: list[LlmFallbackItem] | None = None
 
 
 @app.get("/internal/v1/llm/config")
@@ -243,7 +252,9 @@ async def update_llm_config(
         model=payload.model,
         api_key=payload.api_key,
         allow_remote=payload.allow_remote,
+        fallbacks=[item.model_dump() for item in payload.fallbacks] if payload.fallbacks is not None else None,
     )
+    clear_diagnosis_cache()
     provider, model, llm_status = await check_llm_health(cfg)
     return {
         **get_public_llm_config(),

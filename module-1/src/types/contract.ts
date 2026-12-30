@@ -201,6 +201,19 @@ export interface SessionListResponse {
   offset?: number;
 }
 
+export interface ProviderKeySummary {
+  has_key: boolean;
+  preview: string;
+}
+
+export interface LlmFallbackPayload {
+  provider: string;
+  base_url: string;
+  model: string;
+  api_key?: string | null;
+  allow_remote?: boolean;
+}
+
 export interface LlmConfigState {
   provider: string;
   base_url: string;
@@ -209,6 +222,8 @@ export interface LlmConfigState {
   api_key_preview?: string;
   allow_remote?: boolean;
   llm_status?: string;
+  fallback_count?: number;
+  fallback_models?: string[];
 }
 
 export interface LlmConfigUpdatePayload {
@@ -217,4 +232,5 @@ export interface LlmConfigUpdatePayload {
   model: string;
   api_key?: string | null;
   allow_remote?: boolean;
+  fallbacks?: LlmFallbackPayload[];
 }

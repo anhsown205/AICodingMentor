@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import json
 import logging
 import re
 import time
@@ -18,10 +19,9 @@ from app.env_cache import load_env_config
 from app.schemas import RootCauseAnalysis, SuggestedFileFix
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
-OVERRIDE_ENV_FILE = Path(
-    (Path("/data") if Path("/data").exists() else Path(__file__).resolve().parents[1] / ".data")
-    / "llm_override.env"
-)
+_RUNTIME_DATA_DIR = Path("/data") if Path("/data").exists() else Path(__file__).resolve().parents[1] / ".data"
+OVERRIDE_ENV_FILE = _RUNTIME_DATA_DIR / "llm_override.env"
+FALLBACKS_FILE = _RUNTIME_DATA_DIR / "llm_fallbacks.json"
 DEFAULT_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_MODEL = "qwen2.5-coder:3b"
 DEFAULT_TIMEOUT_SECONDS = 22
@@ -29,6 +29,23 @@ MAX_TIMEOUT_SECONDS = 180
 DEFAULT_OLLAMA_NUM_CTX = 4096
 MAX_ATTEMPTS = 3
 SUPPORTED_PROVIDERS = {"ollama", "openai_compatible"}
+
+# Same-provider free-tier fallback models (Groq/Gemini/OpenRouter rate limits are often per-model)
+SAME_PROVIDER_FREE_FALLBACKS: dict[str, list[str]] = {
+    "api.groq.com": [
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
+    ],
+    "generativelanguage.googleapis.com": [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+    ],
+    "openrouter.ai": [
+        "openrouter/free",
+        "google/gemma-4-31b-it:free",
+    ],
+}
 logger = logging.getLogger(__name__)
 _shared_http_client: httpx.AsyncClient | None = None
 
@@ -115,6 +132,18 @@ class FixDraft(HintDraft):
     suggested_fixes: list[SuggestedFileFix] = Field(default_factory=list)
 
 
+class MultiLevelDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    level_1_steps: list[str]
+    level_2_steps: list[str]
+    level_3_steps: list[str]
+    reference_ids: list[str] = Field(default_factory=list)
+    root_cause_analysis: RootCauseAnalysis | None = None
+    suggested_code: str | None = None
+    suggested_fixes: list[SuggestedFileFix] = Field(default_factory=list)
+
+
 @dataclass(frozen=True)
 class LLMConfig:
     provider: Literal["ollama", "openai_compatible"]
@@ -198,8 +227,111 @@ def _mask_secret(value: str) -> str:
     return f"{cleaned[:4]}...{cleaned[-4:]}"
 
 
+def _load_saved_fallbacks() -> list[dict]:
+    if not FALLBACKS_FILE.exists():
+        return []
+    try:
+        raw = json.loads(FALLBACKS_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return [item for item in raw if isinstance(item, dict)]
+    except (OSError, ValueError, TypeError):
+        pass
+    return []
+
+
+def _save_fallbacks(fallbacks: list[dict]) -> None:
+    sanitized: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for item in fallbacks:
+        if not isinstance(item, dict):
+            continue
+        raw_provider = str(item.get("provider") or "").strip().lower()
+        provider = "openai_compatible" if raw_provider == "openai" else raw_provider
+        if provider not in SUPPORTED_PROVIDERS:
+            continue
+        base_url = str(item.get("base_url") or "").strip().rstrip("/")
+        model = str(item.get("model") or "").strip()
+        api_key = str(item.get("api_key") or "").strip()
+        allow_remote = bool(item.get("allow_remote", False))
+        if not base_url or not model or any(c.isspace() for c in model):
+            continue
+        if provider == "ollama":
+            if allow_remote:
+                if not _is_valid_http_url(base_url):
+                    continue
+            elif not _is_local_ollama_url(base_url):
+                continue
+        else:
+            if not _is_valid_http_url(base_url) or not api_key:
+                continue
+        dedup_key = (provider, base_url, model)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        sanitized.append(
+            {
+                "provider": provider,
+                "base_url": base_url,
+                "model": model,
+                "api_key": api_key,
+                "allow_remote": allow_remote,
+            }
+        )
+    FALLBACKS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    FALLBACKS_FILE.write_text(json.dumps(sanitized, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _build_fallback_candidates(primary: LLMConfig) -> list[LLMConfig]:
+    candidates: list[LLMConfig] = [primary]
+    seen: set[tuple[str, str, str]] = {(primary.provider, primary.base_url.rstrip("/"), primary.model)}
+
+    # 1. Same-provider free model fallbacks (e.g. Groq per-model TPM/RPM limits)
+    if primary.provider == "openai_compatible" and primary.api_key:
+        lower_url = primary.base_url.lower()
+        for host_key, alt_models in SAME_PROVIDER_FREE_FALLBACKS.items():
+            if host_key in lower_url:
+                for alt_model in alt_models:
+                    key = (primary.provider, primary.base_url.rstrip("/"), alt_model)
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(
+                            LLMConfig(
+                                provider=primary.provider,
+                                base_url=primary.base_url,
+                                model=alt_model,
+                                timeout=primary.timeout,
+                                api_key=primary.api_key,
+                                allow_remote=primary.allow_remote,
+                            )
+                        )
+                break
+
+    # 2. Cross-provider saved fallbacks (synced from VS Code SecretStorage Key Vault)
+    for item in _load_saved_fallbacks():
+        provider = item["provider"]
+        base_url = item["base_url"]
+        model = item["model"]
+        key = (provider, base_url.rstrip("/"), model)
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(
+            LLMConfig(
+                provider=provider,
+                base_url=base_url,
+                model=model,
+                timeout=primary.timeout,
+                api_key=item.get("api_key", ""),
+                allow_remote=bool(item.get("allow_remote", False)),
+            )
+        )
+
+    return candidates
+
+
 def get_public_llm_config() -> dict:
     cfg = _read_config()
+    saved_fallbacks = _load_saved_fallbacks()
     return {
         "provider": cfg.provider,
         "base_url": cfg.base_url,
@@ -207,6 +339,8 @@ def get_public_llm_config() -> dict:
         "has_api_key": bool(cfg.api_key),
         "api_key_preview": _mask_secret(cfg.api_key),
         "allow_remote": cfg.allow_remote,
+        "fallback_count": len(saved_fallbacks),
+        "fallback_models": [item.get("model", "") for item in saved_fallbacks if item.get("model")],
     }
 
 
@@ -217,6 +351,7 @@ def save_runtime_llm_config(
     model: str,
     api_key: str | None = None,
     allow_remote: bool = False,
+    fallbacks: list[dict] | None = None,
 ) -> LLMConfig:
     existing = _load_override_values()
     try:
@@ -259,13 +394,16 @@ def save_runtime_llm_config(
     previous_content = OVERRIDE_ENV_FILE.read_text(encoding="utf-8") if OVERRIDE_ENV_FILE.exists() else None
     OVERRIDE_ENV_FILE.write_text("\n".join(candidate_lines) + "\n", encoding="utf-8")
     try:
-        return _read_config()
+        saved_cfg = _read_config()
     except AIServiceError:
         if previous_content is None:
             OVERRIDE_ENV_FILE.unlink(missing_ok=True)
         else:
             OVERRIDE_ENV_FILE.write_text(previous_content, encoding="utf-8")
         raise
+    if fallbacks is not None:
+        _save_fallbacks(fallbacks)
+    return saved_cfg
 
 
 def _read_config() -> LLMConfig:
@@ -430,24 +568,19 @@ async def check_llm_health(cfg: LLMConfig | None = None) -> tuple[str, str, str]
         return resolved.provider, resolved.model, "unavailable"
 
 
-async def request_guidance(
+async def _request_guidance_single(
+    cfg: LLMConfig,
     input_data: str,
     instructions: str,
     *,
     step_count: int,
     allow_code: bool,
     output_validator: Callable[[HintDraft], list[str]] | None = None,
-    timeout_seconds: float | None = None,
+    timeout: float,
     num_predict: int = 900,
     available_reference_ids: list[str] | None = None,
+    max_attempts: int = MAX_ATTEMPTS,
 ) -> HintDraft:
-    cfg = _read_config()
-    timeout = cfg.timeout
-    if timeout_seconds is not None:
-        timeout = min(timeout, timeout_seconds)
-    if timeout <= 0:
-        raise AIRequestTimeout("Ngân sách thời gian xử lý AI đã hết.")
-
     draft_schema = FixDraft if allow_code else HintDraft
     response_schema = draft_schema.model_json_schema()
     response_schema["additionalProperties"] = False
@@ -499,11 +632,12 @@ async def request_guidance(
         }
     else:
         endpoint = _openai_chat_url(cfg.base_url)
+        min_cloud_tokens = 1024 if allow_code else 700
         payload = {
             "model": cfg.model,
             "messages": list(base_messages),
             "temperature": 0.1,
-            "max_tokens": max(num_predict, 1024),
+            "max_tokens": max(num_predict, min_cloud_tokens),
             "stream": False,
             "response_format": {
                 "type": "json_schema",
@@ -522,7 +656,7 @@ async def request_guidance(
     try:
         async with asyncio.timeout(timeout):
             async with _acquire_http_client(timeout) as (client, is_shared):
-                for attempt in range(MAX_ATTEMPTS):
+                for attempt in range(max_attempts):
                     temp = 0.1 if attempt == 0 else (0.25 + 0.15 * attempt)
                     if cfg.provider == "ollama":
                         payload["options"]["temperature"] = temp
@@ -598,7 +732,7 @@ async def request_guidance(
                                 attempt + 1,
                                 "|".join(violations),
                             )
-                            if attempt == MAX_ATTEMPTS - 1:
+                            if attempt == max_attempts - 1:
                                 raise AIServiceError(
                                     f"{provider_name} tiếp tục vi phạm quy tắc nội dung sau hai lần tạo lại.",
                                     error_code="GUARDRAIL_VIOLATION",
@@ -660,13 +794,23 @@ async def request_guidance(
                                 if cfg.provider == "ollama"
                                 else f"Không tìm thấy endpoint hoặc model '{cfg.model}' tại {provider_name}."
                             )
-                            raise AIServiceError(hint) from None
+                            raise AIServiceError(hint, error_code="MODEL_NOT_FOUND") from None
                         if status_code not in (408, 429, 500, 502, 503, 504):
                             raise AIServiceError(f"{provider_name} từ chối yêu cầu chẩn đoán.") from None
-                        if attempt == MAX_ATTEMPTS - 1:
-                            raise AIServiceError(f"{provider_name} đang bận hoặc quá tải (HTTP {status_code}).") from None
+                        if status_code == 429 and max_attempts <= 2:
+                            # Fast fail to allow immediate fallback to next model/provider
+                            raise AIServiceError(
+                                f"{provider_name} đang bận hoặc quá tải (HTTP 429).",
+                                error_code="LLM_RATE_LIMITED",
+                            ) from None
+                        if attempt == max_attempts - 1:
+                            err_code = "LLM_RATE_LIMITED" if status_code == 429 else "AI_ENGINE_UNAVAILABLE"
+                            raise AIServiceError(
+                                f"{provider_name} đang bận hoặc quá tải (HTTP {status_code}).",
+                                error_code=err_code,
+                            ) from None
                     except (ValueError, ValidationError):
-                        if attempt == MAX_ATTEMPTS - 1:
+                        if attempt == max_attempts - 1:
                             raise AIServiceError(f"{provider_name} trả về nội dung không đúng cấu trúc yêu cầu.") from None
 
                     delay = _retry_delay_seconds(
@@ -684,3 +828,298 @@ async def request_guidance(
         raise AIServiceError(f"Không thể kết nối tới {location}.") from None
 
     raise AIServiceError(f"{provider_name} không trả về hướng dẫn hợp lệ.")
+
+
+async def request_guidance(
+    input_data: str,
+    instructions: str,
+    *,
+    step_count: int,
+    allow_code: bool,
+    output_validator: Callable[[HintDraft], list[str]] | None = None,
+    timeout_seconds: float | None = None,
+    num_predict: int = 900,
+    available_reference_ids: list[str] | None = None,
+) -> HintDraft:
+    primary_cfg = _read_config()
+    total_timeout = primary_cfg.timeout
+    if timeout_seconds is not None:
+        total_timeout = min(total_timeout, timeout_seconds)
+    if total_timeout <= 0:
+        raise AIRequestTimeout("Ngân sách thời gian xử lý AI đã hết.")
+
+    candidates = _build_fallback_candidates(primary_cfg)
+    has_fallbacks = len(candidates) > 1
+    deadline = time.monotonic() + total_timeout
+    last_error: AIServiceError | None = None
+
+    for idx, candidate in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 1.0:
+            break
+        is_last = idx == len(candidates) - 1
+        # Keep full MAX_ATTEMPTS when single candidate or last candidate; use fast failover (2 attempts) when fallbacks remain
+        attempts = MAX_ATTEMPTS if (not has_fallbacks or is_last) else 2
+        try:
+            draft = await _request_guidance_single(
+                candidate,
+                input_data,
+                instructions,
+                step_count=step_count,
+                allow_code=allow_code,
+                output_validator=output_validator,
+                timeout=remaining,
+                num_predict=num_predict,
+                available_reference_ids=available_reference_ids,
+                max_attempts=attempts,
+            )
+            if idx > 0:
+                logger.info(
+                    "llm_fallback_succeeded primary=%s active_provider=%s active_model=%s",
+                    primary_cfg.model,
+                    candidate.provider,
+                    candidate.model,
+                )
+            return draft
+        except AIServiceError as error:
+            last_error = error
+            if error.error_code == "GUARDRAIL_VIOLATION" or is_last:
+                raise
+            next_candidate = candidates[idx + 1]
+            logger.warning(
+                "llm_fallback_triggered from=%s/%s to=%s/%s error_code=%s",
+                candidate.provider,
+                candidate.model,
+                next_candidate.provider,
+                next_candidate.model,
+                error.error_code,
+            )
+
+    if last_error is not None:
+        raise last_error
+    raise AIRequestTimeout("Ngân sách thời gian xử lý AI đã hết.")
+
+
+async def _request_multilevel_single(
+    cfg: LLMConfig,
+    input_data: str,
+    instructions: str,
+    *,
+    level_step_counts: tuple[int, int, int],
+    timeout: float,
+    num_predict: int = 2200,
+    available_reference_ids: list[str] | None = None,
+    max_attempts: int = 2,
+) -> MultiLevelDraft:
+    l1_count, l2_count, l3_count = level_step_counts
+    response_schema = MultiLevelDraft.model_json_schema()
+    response_schema["additionalProperties"] = False
+    response_schema["properties"]["level_1_steps"].update(minItems=l1_count, maxItems=l1_count)
+    response_schema["properties"]["level_2_steps"].update(minItems=l2_count, maxItems=l2_count)
+    response_schema["properties"]["level_3_steps"].update(minItems=l3_count, maxItems=l3_count)
+    required_fields = list(response_schema.get("required") or [])
+    for key in ("level_1_steps", "level_2_steps", "level_3_steps", "reference_ids"):
+        if key not in required_fields:
+            required_fields.append(key)
+    response_schema["required"] = required_fields
+    if available_reference_ids is not None:
+        ref_prop = response_schema["properties"]["reference_ids"]
+        if available_reference_ids:
+            ref_prop["items"] = {"type": "string", "enum": available_reference_ids}
+        else:
+            ref_prop["maxItems"] = 0
+
+    provider_name = _provider_label(cfg)
+    base_instructions = (
+        f"{instructions}\n"
+        f"BẮT BUỘC trả về JSON hợp lệ duy nhất gồm các khóa: "
+        f'"level_1_steps" (đúng {l1_count} chuỗi), "level_2_steps" (đúng {l2_count} chuỗi), '
+        f'"level_3_steps" (đúng {l3_count} chuỗi), "reference_ids", "root_cause_analysis", '
+        f'"suggested_code", "suggested_fixes".'
+    )
+    endpoint = _openai_chat_url(cfg.base_url)
+    payload: dict = {
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": base_instructions},
+            {"role": "user", "content": input_data},
+        ],
+        "temperature": 0.1,
+        "max_tokens": max(num_predict, 1800),
+        "stream": False,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "mentor_multilevel_guidance",
+                "strict": True,
+                "schema": response_schema,
+            },
+        },
+    }
+    headers = _build_auth_headers(cfg)
+    response_format_mode = "json_schema"
+    deadline = time.monotonic() + timeout
+
+    try:
+        async with asyncio.timeout(timeout):
+            async with _acquire_http_client(timeout) as (client, is_shared):
+                for attempt in range(max_attempts):
+                    payload["temperature"] = 0.1 if attempt == 0 else 0.25
+                    if response_format_mode == "json_object":
+                        payload["response_format"] = {"type": "json_object"}
+                    elif response_format_mode == "none":
+                        payload.pop("response_format", None)
+
+                    failed_response: httpx.Response | None = None
+                    try:
+                        post_kwargs: dict = {"json": payload}
+                        if headers:
+                            post_kwargs["headers"] = headers
+                        if is_shared:
+                            post_kwargs["timeout"] = max(0.5, deadline - time.monotonic())
+                        response = await client.post(endpoint, **post_kwargs)
+
+                        if response.status_code in (400, 422) and response_format_mode == "json_schema":
+                            response_format_mode = "json_object"
+                            payload["response_format"] = {"type": "json_object"}
+                            retry_kwargs: dict = {"json": payload}
+                            if headers:
+                                retry_kwargs["headers"] = headers
+                            if is_shared:
+                                retry_kwargs["timeout"] = max(0.5, deadline - time.monotonic())
+                            response = await client.post(endpoint, **retry_kwargs)
+
+                        if response.status_code in (400, 422) and response_format_mode == "json_object":
+                            response_format_mode = "none"
+                            payload.pop("response_format", None)
+                            retry_kwargs2: dict = {"json": payload}
+                            if headers:
+                                retry_kwargs2["headers"] = headers
+                            if is_shared:
+                                retry_kwargs2["timeout"] = max(0.5, deadline - time.monotonic())
+                            response = await client.post(endpoint, **retry_kwargs2)
+
+                        response.raise_for_status()
+                        data = response.json()
+                        choices = data.get("choices") or []
+                        content = (
+                            choices[0].get("message", {}).get("content")
+                            if choices and isinstance(choices[0], dict)
+                            else None
+                        )
+                        if not isinstance(content, str) or not content.strip():
+                            raise ValueError(f"{provider_name} returned empty multilevel content")
+
+                        draft = MultiLevelDraft.model_validate_json(_extract_json_content(content))
+                        if (
+                            len(draft.level_1_steps) != l1_count
+                            or len(draft.level_2_steps) != l2_count
+                            or len(draft.level_3_steps) != l3_count
+                            or not all(s.strip() for s in draft.level_1_steps)
+                            or not all(s.strip() for s in draft.level_2_steps)
+                            or not all(s.strip() for s in draft.level_3_steps)
+                        ):
+                            raise ValueError(f"{provider_name} returned incomplete multilevel steps")
+                        return draft
+                    except httpx.HTTPStatusError as error:
+                        failed_response = error.response
+                        status_code = error.response.status_code
+                        if status_code in (401, 403):
+                            raise AIServiceError(
+                                f"Xác thực với {provider_name} thất bại (kiểm tra LLM_API_KEY).",
+                                status_code=503,
+                                error_code="AI_CONFIGURATION_INVALID",
+                            ) from None
+                        if status_code == 404:
+                            raise AIServiceError(
+                                f"Không tìm thấy endpoint hoặc model '{cfg.model}' tại {provider_name}.",
+                                error_code="MODEL_NOT_FOUND",
+                            ) from None
+                        if status_code == 429 or attempt == max_attempts - 1:
+                            raise AIServiceError(
+                                f"{provider_name} đang bận hoặc quá tải (HTTP {status_code}).",
+                                error_code="LLM_RATE_LIMITED" if status_code == 429 else "AI_ENGINE_UNAVAILABLE",
+                            ) from None
+                    except (ValueError, ValidationError):
+                        if attempt == max_attempts - 1:
+                            raise AIServiceError(
+                                f"{provider_name} trả về JSON 3-in-1 không đúng cấu trúc.",
+                                error_code="MULTILEVEL_PARSE_FAILED",
+                            ) from None
+
+                    delay = _retry_delay_seconds(
+                        attempt,
+                        response=failed_response,
+                        remaining_timeout=deadline - time.monotonic(),
+                    )
+                    await asyncio.sleep(delay)
+    except (TimeoutError, httpx.TimeoutException):
+        raise AIRequestTimeout(f"{provider_name} vượt quá ngân sách thời gian xử lý.") from None
+    except AIServiceError:
+        raise
+    except httpx.HTTPError:
+        raise AIServiceError(f"Không thể kết nối tới {provider_name}.") from None
+
+    raise AIServiceError(f"{provider_name} không trả về dữ liệu 3-in-1 hợp lệ.")
+
+
+async def request_multilevel_guidance(
+    input_data: str,
+    instructions: str,
+    *,
+    level_step_counts: tuple[int, int, int],
+    timeout_seconds: float | None = None,
+    num_predict: int = 2200,
+    available_reference_ids: list[str] | None = None,
+) -> MultiLevelDraft:
+    primary_cfg = _read_config()
+    total_timeout = primary_cfg.timeout
+    if timeout_seconds is not None:
+        total_timeout = min(total_timeout, timeout_seconds)
+    if total_timeout <= 0:
+        raise AIRequestTimeout("Ngân sách thời gian xử lý AI đã hết.")
+
+    # Only use cloud (openai_compatible) candidates for 3-in-1 bundle
+    candidates = [c for c in _build_fallback_candidates(primary_cfg) if c.provider == "openai_compatible"]
+    if not candidates:
+        raise AIServiceError("Chế độ 3-in-1 chỉ áp dụng cho Cloud LLM.", error_code="MULTILEVEL_UNSUPPORTED")
+
+    deadline = time.monotonic() + total_timeout
+    last_error: AIServiceError | None = None
+    for idx, candidate in enumerate(candidates):
+        remaining = deadline - time.monotonic()
+        if remaining <= 2.0:
+            break
+        is_last = idx == len(candidates) - 1
+        try:
+            draft = await _request_multilevel_single(
+                candidate,
+                input_data,
+                instructions,
+                level_step_counts=level_step_counts,
+                timeout=remaining,
+                num_predict=num_predict,
+                available_reference_ids=available_reference_ids,
+                max_attempts=2 if not is_last else 2,
+            )
+            if idx > 0:
+                logger.info(
+                    "llm_multilevel_fallback_succeeded primary=%s active_model=%s",
+                    primary_cfg.model,
+                    candidate.model,
+                )
+            return draft
+        except AIServiceError as error:
+            last_error = error
+            if is_last:
+                raise
+            logger.warning(
+                "llm_multilevel_fallback_triggered from=%s to=%s error_code=%s",
+                candidate.model,
+                candidates[idx + 1].model,
+                error.error_code,
+            )
+
+    if last_error is not None:
+        raise last_error
+    raise AIRequestTimeout("Ngân sách thời gian xử lý AI đã hết.")

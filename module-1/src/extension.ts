@@ -9,6 +9,7 @@ import {
   MentorApiClient,
   MentorClientConfig,
 } from './services/apiClient';
+import { ApiKeyVault } from './services/apiKeyVault';
 import { ClientIdentityService } from './services/clientIdentity';
 import { ContextCollector } from './services/contextCollector';
 import { DIFF_SCHEME, SuggestedCodeContentProvider } from './services/diffProvider';
@@ -67,6 +68,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const diffProvider = new SuggestedCodeContentProvider();
   const highlightManager = new EditorHighlightManager();
   const terminalCapture = new TerminalCaptureService(true);
+  const apiKeyVault = new ApiKeyVault(context.secrets);
   const setUseMockMode = async (enabled: boolean): Promise<void> => {
     const cfg = vscode.workspace.getConfiguration('aiCodingMentor');
     const inspected = cfg.inspect<boolean>('useMockMode');
@@ -111,7 +113,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     },
     terminalCapture,
     highlightManager,
-    context.extensionPath
+    context.extensionPath,
+    apiKeyVault
   );
   void sidebarProvider.refreshHealth();
 

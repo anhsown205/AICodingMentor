@@ -5,6 +5,7 @@ import {
   MAX_PAYLOAD_BYTES,
   MentorApiClient,
 } from '../services/apiClient';
+import { ApiKeyVault, detectProviderVaultId, ProviderVaultId } from '../services/apiKeyVault';
 import { ContextCollector } from '../services/contextCollector';
 import { SuggestedCodeContentProvider } from '../services/diffProvider';
 import { saveLlmConfigToEnvFiles } from '../services/envFileWriter';
@@ -156,6 +157,22 @@ type WebviewIncomingMessage =
   | { command?: 'deleteDocument'; type?: 'deleteDocument'; documentId: string }
   | { command?: 'getLlmConfig'; type?: 'getLlmConfig' }
   | { command?: 'saveLlmConfig'; type?: 'saveLlmConfig'; config: LlmConfigUpdatePayload }
+  | {
+      command?: 'selectModel';
+      type?: 'selectModel';
+      provider: string;
+      base_url: string;
+      model: string;
+      providerVaultId?: ProviderVaultId | 'ollama';
+    }
+  | {
+      command?: 'saveProviderKey';
+      type?: 'saveProviderKey';
+      providerVaultId: ProviderVaultId;
+      apiKey: string;
+      activateModel?: { provider: string; base_url: string; model: string } | null;
+    }
+  | { command?: 'deleteProviderKey'; type?: 'deleteProviderKey'; providerVaultId: ProviderVaultId }
   | { command?: 'openProviderGuideUrl'; type?: 'openProviderGuideUrl'; url: string }
   | { command?: 'toggleAttachCapturedTerminal'; type?: 'toggleAttachCapturedTerminal'; attach?: boolean }
   | { command?: 'dismissCapturedTerminal'; type?: 'dismissCapturedTerminal' };
@@ -204,7 +221,8 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     private readonly onRequestSwitchToBackend?: () => Promise<void>,
     private readonly terminalCapture?: TerminalCaptureService,
     private readonly highlightManager?: EditorHighlightManager,
-    private readonly extensionPath?: string
+    private readonly extensionPath?: string,
+    private readonly apiKeyVault: ApiKeyVault = new ApiKeyVault()
   ) {
     const initialInclude = Boolean(
       this.getRuntimeSettings().includeTerminalByDefault
@@ -370,6 +388,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           this.syncFullState();
           await this.refreshHealth();
           void this.handleListDocuments(true);
+          void this.handleGetLlmConfig();
           break;
 
         case 'newSession':
@@ -572,6 +591,48 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           const cfg = (msg as { config?: LlmConfigUpdatePayload }).config;
           if (cfg) {
             await this.handleSaveLlmConfig(cfg);
+          }
+          break;
+        }
+
+        case 'selectModel': {
+          const payload = msg as {
+            provider?: string;
+            base_url?: string;
+            model?: string;
+            providerVaultId?: ProviderVaultId | 'ollama';
+          };
+          if (payload.provider && payload.base_url && payload.model) {
+            await this.handleSelectModel({
+              provider: payload.provider,
+              base_url: payload.base_url,
+              model: payload.model,
+              providerVaultId: payload.providerVaultId,
+            });
+          }
+          break;
+        }
+
+        case 'saveProviderKey': {
+          const payload = msg as {
+            providerVaultId?: ProviderVaultId;
+            apiKey?: string;
+            activateModel?: { provider: string; base_url: string; model: string } | null;
+          };
+          if (payload.providerVaultId && typeof payload.apiKey === 'string') {
+            await this.handleSaveProviderKey(
+              payload.providerVaultId,
+              payload.apiKey,
+              payload.activateModel ?? null
+            );
+          }
+          break;
+        }
+
+        case 'deleteProviderKey': {
+          const providerVaultId = (msg as { providerVaultId?: ProviderVaultId }).providerVaultId;
+          if (providerVaultId) {
+            await this.handleDeleteProviderKey(providerVaultId);
           }
           break;
         }
@@ -1281,6 +1342,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       edit.replace(freshDoc.uri, replaceRange, replaceText);
       const applied = await vscode.workspace.applyEdit(edit);
       if (applied) {
+        this.highlightManager?.clear();
         await vscode.window.showTextDocument(freshDoc, { preview: false });
         void vscode.window.showInformationMessage(
           `Đã áp dụng bản sửa vào ${fix.relative_path} (nhấn Ctrl+Z để hoàn tác).`
@@ -1403,6 +1465,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       edit.replace(openDoc.uri, targetRange, suggestedCode);
       const applied = await vscode.workspace.applyEdit(edit);
       if (applied) {
+        this.highlightManager?.clear();
         void vscode.window.showInformationMessage(
           `Đã áp dụng mã đề xuất vào ${fileContext.relative_path} (nhấn Ctrl+Z để hoàn tác).`
         );
@@ -1448,6 +1511,7 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         const edit = new vscode.WorkspaceEdit();
         edit.replace(freshDoc.uri, replaceRange, replaceText);
         if (await vscode.workspace.applyEdit(edit)) {
+          this.highlightManager?.clear();
           await vscode.window.showTextDocument(freshDoc, { preview: false });
           void vscode.window.showInformationMessage(
             `Đã thay thế bản sửa vào ${fileContext.relative_path} (nhấn Ctrl+Z để hoàn tác).`
@@ -1932,11 +1996,13 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     if (!this.view) {
       return;
     }
+    const keyVault = await this.apiKeyVault.getSummary();
     try {
       const config: LlmConfigState = await this.apiClient.getLlmConfig();
       void this.view.webview.postMessage({
         type: 'llmConfigUpdate',
         config,
+        keyVault,
         saving: false,
         error: null,
         notice: null,
@@ -1945,9 +2011,177 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       void this.view.webview.postMessage({
         type: 'llmConfigUpdate',
         config: null,
+        keyVault,
         saving: false,
         error: err instanceof Error ? err.message : 'Không đọc được cấu hình mô hình AI.',
         notice: null,
+      });
+    }
+  }
+
+  private async handleSelectModel(target: {
+    provider: string;
+    base_url: string;
+    model: string;
+    providerVaultId?: ProviderVaultId | 'ollama';
+  }): Promise<void> {
+    if (!this.view) {
+      return;
+    }
+    const vaultId: ProviderVaultId | null =
+      target.provider === 'ollama'
+        ? null
+        : target.providerVaultId && target.providerVaultId !== 'ollama'
+          ? target.providerVaultId
+          : detectProviderVaultId(target.provider, target.base_url);
+
+    let apiKey: string | null = null;
+    if (vaultId) {
+      const storedKey = await this.apiKeyVault.getKey(vaultId);
+      if (!storedKey) {
+        const keyVault = await this.apiKeyVault.getSummary();
+        void this.view.webview.postMessage({
+          type: 'llmConfigUpdate',
+          keyVault,
+          saving: false,
+          needApiKeyFor: vaultId,
+          pendingModel: {
+            provider: target.provider,
+            base_url: target.base_url,
+            model: target.model,
+          },
+          error: null,
+          notice: `Chưa có API Key cho ${vaultId.toUpperCase()}. Nhập 1 lần bên dưới để tự lưu và kích hoạt ${target.model}.`,
+        });
+        return;
+      }
+      apiKey = storedKey;
+    }
+
+    const fallbacks = await this.apiKeyVault.buildFallbacks(vaultId ?? 'ollama');
+    await this.handleSaveLlmConfig({
+      provider: target.provider,
+      base_url: target.base_url,
+      model: target.model,
+      api_key: apiKey,
+      allow_remote: false,
+      fallbacks,
+    });
+  }
+
+  private async handleSaveProviderKey(
+    providerVaultId: ProviderVaultId,
+    apiKey: string,
+    activateModel: { provider: string; base_url: string; model: string } | null
+  ): Promise<void> {
+    if (!this.view) {
+      return;
+    }
+    const cleaned = apiKey.trim();
+    if (!cleaned) {
+      const keyVault = await this.apiKeyVault.getSummary();
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        keyVault,
+        saving: false,
+        error: 'Vui lòng dán API Key hợp lệ trước khi lưu.',
+        notice: null,
+      });
+      return;
+    }
+
+    await this.apiKeyVault.setKey(providerVaultId, cleaned);
+
+    if (activateModel) {
+      const fallbacks = await this.apiKeyVault.buildFallbacks(providerVaultId);
+      await this.handleSaveLlmConfig({
+        provider: activateModel.provider,
+        base_url: activateModel.base_url,
+        model: activateModel.model,
+        api_key: cleaned,
+        allow_remote: false,
+        fallbacks,
+      });
+      return;
+    }
+
+    // Sync updated fallback pool to Module 3 without changing active model
+    try {
+      const current = await this.apiClient.getLlmConfig();
+      const activeVaultId =
+        current.provider === 'ollama'
+          ? 'ollama'
+          : detectProviderVaultId(current.provider, current.base_url);
+      const fallbacks = await this.apiKeyVault.buildFallbacks(activeVaultId);
+      const activeKey =
+        activeVaultId && activeVaultId !== 'ollama'
+          ? (await this.apiKeyVault.getKey(activeVaultId)) || null
+          : null;
+      const updated = await this.apiClient.updateLlmConfig({
+        provider: current.provider,
+        base_url: current.base_url,
+        model: current.model,
+        api_key: activeKey,
+        allow_remote: Boolean(current.allow_remote),
+        fallbacks,
+      });
+      const keyVault = await this.apiKeyVault.getSummary();
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        config: updated,
+        keyVault,
+        saving: false,
+        error: null,
+        notice: `Đã lưu khóa ${providerVaultId.toUpperCase()} an toàn & cập nhật danh sách dự phòng Auto-Fallback.`,
+      });
+    } catch {
+      const keyVault = await this.apiKeyVault.getSummary();
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        keyVault,
+        saving: false,
+        error: null,
+        notice: `Đã lưu khóa ${providerVaultId.toUpperCase()} vào VS Code SecretStorage.`,
+      });
+    }
+  }
+
+  private async handleDeleteProviderKey(providerVaultId: ProviderVaultId): Promise<void> {
+    if (!this.view) {
+      return;
+    }
+    await this.apiKeyVault.deleteKey(providerVaultId);
+    const keyVault = await this.apiKeyVault.getSummary();
+    try {
+      const current = await this.apiClient.getLlmConfig();
+      const activeVaultId =
+        current.provider === 'ollama'
+          ? 'ollama'
+          : detectProviderVaultId(current.provider, current.base_url);
+      const fallbacks = await this.apiKeyVault.buildFallbacks(activeVaultId);
+      const updated = await this.apiClient.updateLlmConfig({
+        provider: current.provider,
+        base_url: current.base_url,
+        model: current.model,
+        api_key: null,
+        allow_remote: Boolean(current.allow_remote),
+        fallbacks,
+      });
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        config: updated,
+        keyVault,
+        saving: false,
+        error: null,
+        notice: `Đã xóa API Key của ${providerVaultId.toUpperCase()}.`,
+      });
+    } catch {
+      void this.view.webview.postMessage({
+        type: 'llmConfigUpdate',
+        keyVault,
+        saving: false,
+        error: null,
+        notice: `Đã xóa API Key của ${providerVaultId.toUpperCase()}.`,
       });
     }
   }
@@ -1964,42 +2198,68 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     });
 
     try {
+      const vaultId = detectProviderVaultId(payload.provider, payload.base_url);
+      let effectiveKey = payload.api_key;
+      if (vaultId && effectiveKey && effectiveKey.trim().length > 0) {
+        await this.apiKeyVault.setKey(vaultId, effectiveKey.trim());
+      } else if (vaultId && !effectiveKey) {
+        const stored = await this.apiKeyVault.getKey(vaultId);
+        if (stored) {
+          effectiveKey = stored;
+        }
+      }
+
+      const fallbacks =
+        payload.fallbacks ??
+        (await this.apiKeyVault.buildFallbacks(
+          payload.provider === 'ollama' ? 'ollama' : vaultId
+        ));
+
+      const effectivePayload: LlmConfigUpdatePayload = {
+        ...payload,
+        api_key: effectiveKey,
+        fallbacks,
+      };
+
       const savedEnvPaths = saveLlmConfigToEnvFiles({
-        provider: payload.provider,
-        baseUrl: payload.base_url,
-        model: payload.model,
-        apiKey: payload.api_key,
-        allowRemote: payload.allow_remote,
+        provider: effectivePayload.provider,
+        baseUrl: effectivePayload.base_url,
+        model: effectivePayload.model,
+        apiKey: effectivePayload.api_key,
+        allowRemote: effectivePayload.allow_remote,
         extensionPath: this.extensionPath,
       });
 
-      const updated = await this.apiClient.updateLlmConfig(payload);
+      const updated = await this.apiClient.updateLlmConfig(effectivePayload);
+      const keyVault = await this.apiKeyVault.getSummary();
       await this.refreshHealth();
 
       const envSummary =
         savedEnvPaths.length > 0
-          ? `Đã lưu vào ${savedEnvPaths.length} file .env`
-          : 'Đã cập nhật runtime (chưa mở workspace chứa .env)';
+          ? `Đã chuyển sang ${updated.model}`
+          : `Đã chuyển runtime sang ${updated.model}`;
       const statusText =
         updated.llm_status === 'up'
-          ? 'Kết nối mô hình thành công!'
+          ? 'Sẵn sàng!'
           : updated.llm_status === 'auth_error'
             ? 'Cảnh báo: API Key không hợp lệ (auth_error).'
-            : `Trạng thái mô hình: ${updated.llm_status || 'chưa xác định'}.`;
+            : `Trạng thái: ${updated.llm_status || 'chưa xác định'}.`;
 
       void this.view.webview.postMessage({
         type: 'llmConfigUpdate',
         config: updated,
+        keyVault,
         saving: false,
+        needApiKeyFor: null,
+        pendingModel: null,
         error: updated.llm_status === 'auth_error' ? statusText : null,
-        notice: `${envSummary}. ${statusText}`,
+        notice: `${envSummary} · ${statusText}`,
       });
-      void vscode.window.showInformationMessage(
-        `AI Coding Mentor: ${envSummary} (${updated.model}). ${statusText}`
-      );
     } catch (err) {
+      const keyVault = await this.apiKeyVault.getSummary();
       void this.view.webview.postMessage({
         type: 'llmConfigUpdate',
+        keyVault,
         saving: false,
         error: err instanceof Error ? err.message : 'Lưu cấu hình mô hình AI thất bại.',
         notice: null,
@@ -3182,6 +3442,392 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       background-color: rgba(55, 148, 255, 0.08);
       border-left: 2px solid var(--vscode-textLink-foreground, #3794ff);
     }
+
+    /* Minimalist Model Picker & Key Vault */
+    .model-picker-shell {
+      display: flex;
+      flex-direction: column;
+      background-color: var(--vscode-menu-background, var(--vscode-editorWidget-background, #1e1e1e));
+      border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border, rgba(255, 255, 255, 0.1)));
+      border-radius: 8px;
+      overflow: hidden;
+      margin: 6px 8px;
+    }
+
+    .model-picker-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--vscode-descriptionForeground);
+    }
+
+    .model-picker-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .model-icon-btn {
+      background: transparent;
+      border: none;
+      color: var(--vscode-descriptionForeground);
+      width: 22px;
+      height: 22px;
+      border-radius: 4px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+    }
+
+    .model-icon-btn:hover {
+      background-color: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.08));
+      color: var(--vscode-foreground);
+    }
+
+    .model-picker-list {
+      display: flex;
+      flex-direction: column;
+      padding: 2px 6px 6px;
+      gap: 1px;
+      max-height: 350px;
+      overflow-y: auto;
+    }
+
+    .model-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 5px;
+      border: none;
+      background: transparent;
+      color: var(--vscode-foreground);
+      cursor: pointer;
+      text-align: left;
+      font-size: 12px;
+    }
+
+    .model-row:hover:not(:disabled) {
+      background-color: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.06));
+    }
+
+    .model-row.active {
+      background-color: var(--vscode-list-inactiveSelectionBackground, rgba(255, 255, 255, 0.08));
+    }
+
+    .model-row:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+
+    .model-row-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .provider-glyph {
+      width: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      flex-shrink: 0;
+    }
+
+    .model-row.active .provider-glyph {
+      color: var(--vscode-foreground);
+    }
+
+    .model-row-main {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      flex-wrap: nowrap;
+      overflow: hidden;
+    }
+
+    .model-row-title {
+      font-weight: 500;
+      color: var(--vscode-foreground);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .model-row.active .model-row-title {
+      font-weight: 600;
+    }
+
+    .model-row-sub {
+      font-size: 11px;
+      color: var(--vscode-descriptionForeground);
+      white-space: nowrap;
+    }
+
+    .model-tag {
+      font-size: 10px;
+      padding: 0 5px;
+      border-radius: 999px;
+      border: 1px solid var(--vscode-panel-border, rgba(255, 255, 255, 0.14));
+      color: var(--vscode-descriptionForeground);
+      background: transparent;
+      white-space: nowrap;
+    }
+
+    .model-tag.need-key {
+      opacity: 0.75;
+    }
+
+    .model-row-right {
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--vscode-descriptionForeground);
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .model-row.active .model-row-right {
+      color: var(--vscode-foreground);
+      font-weight: 600;
+    }
+
+    .model-picker-divider {
+      height: 1px;
+      background-color: var(--vscode-panel-border, rgba(255, 255, 255, 0.08));
+      margin: 2px 0;
+    }
+
+    .model-picker-footer-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 12px;
+      border: none;
+      background: transparent;
+      color: var(--vscode-foreground);
+      font-size: 11.5px;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .model-picker-footer-row:hover {
+      background-color: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.06));
+    }
+
+    .model-picker-status-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 12px;
+      border-top: 1px solid var(--vscode-panel-border, rgba(255, 255, 255, 0.08));
+      font-size: 10.5px;
+      color: var(--vscode-descriptionForeground);
+    }
+
+    .model-picker-status-title {
+      font-weight: 500;
+      color: var(--vscode-foreground);
+      font-size: 11px;
+    }
+
+    .model-vault-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 8px 10px 10px;
+      max-height: 400px;
+      overflow-y: auto;
+    }
+
+    .vault-card {
+      border: 1px solid var(--vscode-panel-border, rgba(255, 255, 255, 0.1));
+      border-radius: 6px;
+      padding: 8px 10px;
+      background-color: var(--vscode-editor-background);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .vault-card.focused {
+      border-color: var(--vscode-focusBorder, rgba(255, 255, 255, 0.35));
+    }
+
+    .vault-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .vault-card-title {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      font-size: 11.5px;
+    }
+
+    .vault-input-row {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+    }
+
+    .vault-input-row input {
+      flex: 1;
+      min-width: 0;
+      padding: 4px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.35));
+      background-color: var(--vscode-input-background);
+      color: var(--vscode-input-foreground);
+      font-size: 11.5px;
+    }
+
+    .vault-save-btn {
+      padding: 4px 9px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-panel-border, rgba(255, 255, 255, 0.16));
+      background-color: var(--vscode-button-secondaryBackground, rgba(255, 255, 255, 0.08));
+      color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .vault-save-btn:hover {
+      background-color: var(--vscode-button-secondaryHoverBackground, rgba(255, 255, 255, 0.14));
+    }
+
+    .vault-del-btn {
+      padding: 4px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-panel-border, rgba(255, 255, 255, 0.14));
+      background: transparent;
+      color: var(--vscode-descriptionForeground);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .vault-del-btn:hover {
+      color: var(--vscode-errorForeground, #f85149);
+    }
+
+    .vault-guide-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--vscode-descriptionForeground);
+    }
+
+    .vault-link-btn {
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: var(--vscode-descriptionForeground);
+      font-size: 10.5px;
+      cursor: pointer;
+      text-decoration: underline;
+    }
+
+    .vault-link-btn:hover {
+      color: var(--vscode-foreground);
+    }
+
+    .model-feedback-wrap {
+      padding: 0 10px 4px;
+    }
+
+    .model-notice-inline {
+      font-size: 11px;
+      padding: 5px 8px;
+      border-radius: 5px;
+      background-color: var(--vscode-editor-background);
+      border: 1px solid var(--vscode-panel-border, rgba(255, 255, 255, 0.14));
+      color: var(--vscode-foreground);
+    }
+
+    .model-error-inline {
+      font-size: 11px;
+      padding: 5px 8px;
+      border-radius: 5px;
+      background-color: rgba(248, 81, 73, 0.08);
+      border: 1px solid rgba(248, 81, 73, 0.35);
+      color: var(--vscode-errorForeground, #f85149);
+    }
+
+    .model-quick-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+      background-color: transparent;
+      color: var(--vscode-foreground);
+      cursor: pointer;
+      max-width: 190px;
+    }
+
+    .model-quick-pill:hover {
+      background-color: var(--vscode-list-hoverBackground, rgba(255, 255, 255, 0.06));
+    }
+
+    .model-quick-pill-name {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .custom-model-details {
+      border: 1px solid var(--vscode-panel-border, rgba(255, 255, 255, 0.1));
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 11px;
+    }
+
+    .custom-model-details summary {
+      cursor: pointer;
+      color: var(--vscode-descriptionForeground);
+      font-weight: 500;
+    }
+
+    .custom-model-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+    }
+
+    .custom-model-grid input,
+    .custom-model-grid select {
+      width: 100%;
+      padding: 4px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.35));
+      background-color: var(--vscode-input-background);
+      color: var(--vscode-input-foreground);
+      font-size: 11.5px;
+    }
   </style>
 </head>
 <body>
@@ -3224,49 +3870,40 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
     <section id="contextBar" class="context-bar" aria-live="polite"></section>
 
     <section id="modelPanel" class="history-panel" hidden>
-      <div class="history-header">
-        <span class="history-title">Cấu hình Mô hình AI &amp; API Key</span>
-        <div class="header-actions">
-          <button id="modelCloseBtn" type="button" class="btn-secondary">Đóng</button>
-        </div>
-      </div>
-      <div class="model-form">
-        <div class="model-field">
-          <label for="modelPresetSelect">1. Chọn nhà cung cấp AI</label>
-          <select id="modelPresetSelect">
-            <option value="gemini">Google Gemini (Free Tier · Khuyên dùng)</option>
-            <option value="groq">Groq (Free Tier · Tốc độ cao)</option>
-            <option value="openrouter">OpenRouter (Các model :free miễn phí)</option>
-            <option value="ollama">Ollama Local (Miễn phí trên máy, không cần key)</option>
-          </select>
-        </div>
-
-        <div id="modelGuideBox" class="model-guide-box"></div>
-
-        <div class="model-field">
-          <label for="modelNameSelect">2. Chọn mô hình có sẵn</label>
-          <select id="modelNameSelect"></select>
-        </div>
-
-        <div class="model-field">
-          <label for="modelCustomInput">Hoặc nhập tên mô hình tùy chỉnh</label>
-          <input id="modelCustomInput" type="text" placeholder="Ví dụ: gemini-3.5-flash-lite" />
+      <div class="model-picker-shell">
+        <div id="modelPickerView">
+          <div class="model-picker-header">
+            <span>Model</span>
+            <div class="model-picker-header-actions">
+              <button id="modelRefreshBtn" type="button" class="model-icon-btn" title="Làm mới trạng thái mô hình">&#8635;</button>
+              <button id="modelCloseBtn" type="button" class="model-icon-btn" title="Đóng">&times;</button>
+            </div>
+          </div>
+          <div id="modelFeedback" class="model-feedback-wrap"></div>
+          <div id="modelPickerList" class="model-picker-list"></div>
+          <div class="model-picker-divider"></div>
+          <button id="openKeyVaultBtn" type="button" class="model-picker-footer-row">
+            <span id="openKeyVaultLabel">&#128273; Quản lý API Keys &amp; Dự phòng</span>
+            <span>&rsaquo;</span>
+          </button>
+          <div class="model-picker-status-strip">
+            <div>
+              <div class="model-picker-status-title">Auto-Fallback Free Tier</div>
+              <div id="fallbackStatusDesc">Tự chuyển model dự phòng khi gặp HTTP 429</div>
+            </div>
+            <span id="fallbackCountBadge" class="model-tag has-key">Bật</span>
+          </div>
         </div>
 
-        <div class="model-field">
-          <label for="modelBaseUrlInput">Base URL API</label>
-          <input id="modelBaseUrlInput" type="text" placeholder="https://generativelanguage.googleapis.com/v1beta/openai" />
-        </div>
-
-        <div id="modelApiKeyField" class="model-field">
-          <label for="modelApiKeyInput">3. Nhập API Key <span id="modelKeyStatus"></span></label>
-          <input id="modelApiKeyInput" type="password" placeholder="Dán API Key mới (để trống nếu giữ nguyên key cũ)" />
-        </div>
-
-        <div id="modelFeedback"></div>
-
-        <div class="msg-actions">
-          <button id="modelSaveBtn" type="button" class="accept-fix-btn">Lưu vào .env &amp; Kích hoạt</button>
+        <div id="modelVaultView" hidden>
+          <div class="model-picker-header">
+            <button id="vaultBackBtn" type="button" class="btn-secondary">&larr; Danh sách Model</button>
+            <div class="model-picker-header-actions">
+              <button id="modelVaultCloseBtn" type="button" class="model-icon-btn" title="Đóng">&times;</button>
+            </div>
+          </div>
+          <div id="modelVaultFeedback" class="model-feedback-wrap"></div>
+          <div id="modelVaultList" class="model-vault-list"></div>
         </div>
       </div>
     </section>
@@ -3314,6 +3951,11 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           <button id="modeSummaryBtn" type="button" class="mode-pill-btn" title="Nhấn để chọn chế độ phân tích & tài liệu Business">
             Chế độ: Tự động
           </button>
+          <button id="modelQuickBtn" type="button" class="model-quick-pill" title="Chuyển nhanh mô hình AI">
+            <span id="modelQuickGlyph" class="provider-glyph gemini">&#10022;</span>
+            <span id="modelQuickName" class="model-quick-pill-name">AI Model</span>
+            <span>&#9662;</span>
+          </button>
         </div>
         <div id="terminalCaptureBar" class="terminal-capture-bar" hidden></div>
       </div>
@@ -3350,18 +3992,24 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       const mockNoticeBar = document.getElementById('mockNoticeBar');
       const switchBackendBtn = document.getElementById('switchBackendBtn');
       const modelBtn = document.getElementById('modelBtn');
+      const modelQuickBtn = document.getElementById('modelQuickBtn');
+      const modelQuickGlyph = document.getElementById('modelQuickGlyph');
+      const modelQuickName = document.getElementById('modelQuickName');
       const modelPanel = document.getElementById('modelPanel');
+      const modelPickerView = document.getElementById('modelPickerView');
+      const modelVaultView = document.getElementById('modelVaultView');
+      const modelRefreshBtn = document.getElementById('modelRefreshBtn');
       const modelCloseBtn = document.getElementById('modelCloseBtn');
-      const modelPresetSelect = document.getElementById('modelPresetSelect');
-      const modelGuideBox = document.getElementById('modelGuideBox');
-      const modelNameSelect = document.getElementById('modelNameSelect');
-      const modelCustomInput = document.getElementById('modelCustomInput');
-      const modelBaseUrlInput = document.getElementById('modelBaseUrlInput');
-      const modelApiKeyField = document.getElementById('modelApiKeyField');
-      const modelKeyStatus = document.getElementById('modelKeyStatus');
-      const modelApiKeyInput = document.getElementById('modelApiKeyInput');
+      const modelVaultCloseBtn = document.getElementById('modelVaultCloseBtn');
+      const modelPickerList = document.getElementById('modelPickerList');
+      const modelVaultList = document.getElementById('modelVaultList');
+      const openKeyVaultBtn = document.getElementById('openKeyVaultBtn');
+      const openKeyVaultLabel = document.getElementById('openKeyVaultLabel');
+      const vaultBackBtn = document.getElementById('vaultBackBtn');
+      const fallbackStatusDesc = document.getElementById('fallbackStatusDesc');
+      const fallbackCountBadge = document.getElementById('fallbackCountBadge');
       const modelFeedback = document.getElementById('modelFeedback');
-      const modelSaveBtn = document.getElementById('modelSaveBtn');
+      const modelVaultFeedback = document.getElementById('modelVaultFeedback');
       const docsBtn = document.getElementById('docsBtn');
       const historyBtn = document.getElementById('historyBtn');
       const newSessionBtn = document.getElementById('newSessionBtn');
@@ -3418,71 +4066,77 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
       };
 
       let modelOpen = false;
+      let modelSubView = 'picker'; // 'picker' | 'vault'
       let modelState = {
         config: null,
+        keyVault: {
+          gemini: { has_key: false, preview: '' },
+          groq: { has_key: false, preview: '' },
+          openrouter: { has_key: false, preview: '' }
+        },
+        needApiKeyFor: null,
+        pendingModel: null,
         saving: false,
         error: null,
         notice: null
       };
 
-      const MODEL_PRESETS = {
+      const PROVIDER_META = {
         gemini: {
+          label: 'Google Gemini',
+          glyph: '&#10022;',
+          glyphClass: 'gemini',
           provider: 'openai_compatible',
           baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
-          models: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3-flash-preview'],
-          requiresKey: true,
+          placeholder: 'AIzaSy...',
           guideUrl: 'https://aistudio.google.com/apikey',
-          guideBtn: 'Mở Google AI Studio lấy API Key miễn phí ↗',
-          steps: [
-            'Đăng nhập tài khoản Google tại Google AI Studio (miễn phí Free Tier).',
-            'Bấm "Create API key" → chọn hoặc tạo project → sao chép khóa bắt đầu bằng AIza...',
-            'Dán khóa vào ô API Key bên dưới rồi bấm "Lưu vào .env & Kích hoạt".'
-          ]
+          guideText: 'Lấy key miễn phí tại Google AI Studio ↗'
         },
         groq: {
+          label: 'Groq',
+          glyph: '&#9889;',
+          glyphClass: 'groq',
           provider: 'openai_compatible',
           baseUrl: 'https://api.groq.com/openai/v1',
-          models: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
-          requiresKey: true,
+          placeholder: 'gsk_...',
           guideUrl: 'https://console.groq.com/keys',
-          guideBtn: 'Mở Groq Console lấy API Key miễn phí ↗',
-          steps: [
-            'Đăng nhập Groq Console (bằng Google hoặc GitHub — có Free Tier miễn phí).',
-            'Vào mục API Keys → bấm "Create API Key" → sao chép khóa gsk_...',
-            'Dán vào ô API Key bên dưới và bấm "Lưu vào .env & Kích hoạt".'
-          ]
+          guideText: 'Lấy key miễn phí tại Groq Console ↗'
         },
         openrouter: {
+          label: 'OpenRouter',
+          glyph: '&#9672;',
+          glyphClass: 'openrouter',
           provider: 'openai_compatible',
           baseUrl: 'https://openrouter.ai/api/v1',
-          models: [
-            'openrouter/free',
-            'google/gemma-4-31b-it:free',
-            'z-ai/glm-5.3:free'
-          ],
-          requiresKey: true,
+          placeholder: 'sk-or-v1-...',
           guideUrl: 'https://openrouter.ai/keys',
-          guideBtn: 'Mở OpenRouter lấy API Key miễn phí ↗',
-          steps: [
-            'Đăng nhập OpenRouter (openrouter.ai — openrouter/free và các model :free dùng miễn phí).',
-            'Vào Keys → "Create Key" → sao chép khóa sk-or-...',
-            'Dán vào ô API Key bên dưới rồi bấm "Lưu vào .env & Kích hoạt".'
-          ]
+          guideText: 'Lấy key miễn phí tại OpenRouter ↗'
         },
         ollama: {
+          label: 'Ollama Local',
+          glyph: '&#11041;',
+          glyphClass: 'ollama',
           provider: 'ollama',
           baseUrl: 'http://host.docker.internal:11434',
-          models: ['qwen2.5-coder:3b', 'qwen2.5-coder:7b', 'deepseek-coder-v2'],
-          requiresKey: false,
+          placeholder: '',
           guideUrl: 'https://ollama.com/download',
-          guideBtn: 'Tải Ollama miễn phí cho Windows ↗',
-          steps: [
-            'Cài Ollama trên máy và chạy lệnh "ollama serve" trong PowerShell.',
-            'Tải model bằng lệnh "ollama pull qwen2.5-coder:3b" (hoặc bản 7b).',
-            'Không cần API Key — bấm "Lưu vào .env & Kích hoạt" để dùng cục bộ.'
-          ]
+          guideText: 'Tải Ollama miễn phí ↗'
         }
       };
+
+      const MODEL_CATALOG = [
+        { vaultId: 'gemini', provider: 'openai_compatible', baseUrl: PROVIDER_META.gemini.baseUrl, model: 'gemini-3.5-flash-lite', title: 'Gemini 3.5 Flash Lite', sub: 'Free', badge: '', badgeClass: '' },
+        { vaultId: 'gemini', provider: 'openai_compatible', baseUrl: PROVIDER_META.gemini.baseUrl, model: 'gemini-3.5-flash', title: 'Gemini 3.5 Flash', sub: 'Free', badge: '', badgeClass: '' },
+        { vaultId: 'gemini', provider: 'openai_compatible', baseUrl: PROVIDER_META.gemini.baseUrl, model: 'gemini-3-flash-preview', title: 'Gemini 3 Flash', sub: 'Preview', badge: '', badgeClass: '' },
+        { vaultId: 'groq', provider: 'openai_compatible', baseUrl: PROVIDER_META.groq.baseUrl, model: 'qwen/qwen3.8-27b', title: 'Qwen 3.8 27B', sub: 'Groq', badge: '', badgeClass: '' },
+        { vaultId: 'groq', provider: 'openai_compatible', baseUrl: PROVIDER_META.groq.baseUrl, model: 'openai/gpt-oss-120b', title: 'GPT-OSS 120B', sub: 'Groq', badge: '', badgeClass: '' },
+        { vaultId: 'groq', provider: 'openai_compatible', baseUrl: PROVIDER_META.groq.baseUrl, model: 'openai/gpt-oss-20b', title: 'GPT-OSS 20B', sub: 'Groq', badge: '', badgeClass: '' },
+        { vaultId: 'openrouter', provider: 'openai_compatible', baseUrl: PROVIDER_META.openrouter.baseUrl, model: 'openrouter/free', title: 'OpenRouter Free', sub: 'Auto', badge: '', badgeClass: '' },
+        { vaultId: 'openrouter', provider: 'openai_compatible', baseUrl: PROVIDER_META.openrouter.baseUrl, model: 'google/gemma-4-31b-it:free', title: 'Gemma 4 31B', sub: 'OpenRouter', badge: '', badgeClass: '' },
+        { vaultId: 'openrouter', provider: 'openai_compatible', baseUrl: PROVIDER_META.openrouter.baseUrl, model: 'z-ai/glm-5.3:free', title: 'GLM 5.3', sub: 'OpenRouter', badge: '', badgeClass: '' },
+        { vaultId: 'ollama', provider: 'ollama', baseUrl: PROVIDER_META.ollama.baseUrl, model: 'qwen2.5-coder:3b', title: 'Qwen2.5 Coder 3B', sub: 'Local', badge: '', badgeClass: '' },
+        { vaultId: 'ollama', provider: 'ollama', baseUrl: PROVIDER_META.ollama.baseUrl, model: 'qwen2.5-coder:7b', title: 'Qwen2.5 Coder 7B', sub: 'Local', badge: '', badgeClass: '' }
+      ];
 
       function detectPresetKey(cfg) {
         if (!cfg) { return 'gemini'; }
@@ -3493,30 +4147,146 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         return 'gemini';
       }
 
-      function populatePresetUi(presetKey, preferredModel, preferredUrl) {
-        const preset = MODEL_PRESETS[presetKey] || MODEL_PRESETS.gemini;
-        modelPresetSelect.value = presetKey;
-        modelGuideBox.innerHTML =
-          '<strong>Hướng dẫn lấy khóa &amp; kết nối:</strong>' +
-          '<ol>' + preset.steps.map(function (s) { return '<li>' + escapeHtml(s) + '</li>'; }).join('') + '</ol>' +
-          '<button type="button" class="model-guide-link" data-guide-url="' + escapeHtml(preset.guideUrl) + '">' + escapeHtml(preset.guideBtn) + '</button>';
+      function renderQuickModelPill() {
+        if (!modelQuickName || !modelQuickGlyph) { return; }
+        const cfg = modelState.config;
+        const pKey = detectPresetKey(cfg);
+        const meta = PROVIDER_META[pKey] || PROVIDER_META.gemini;
+        modelQuickGlyph.className = 'provider-glyph ' + meta.glyphClass;
+        modelQuickGlyph.innerHTML = meta.glyph;
+        if (cfg && cfg.model) {
+          const matched = MODEL_CATALOG.find(function (m) { return m.model === cfg.model; });
+          modelQuickName.textContent = matched ? matched.title : cfg.model;
+        } else {
+          modelQuickName.textContent = 'Chọn Model';
+        }
+      }
 
-        modelNameSelect.innerHTML = preset.models
-          .map(function (m) { return '<option value="' + escapeHtml(m) + '">' + escapeHtml(m) + '</option>'; })
-          .join('');
-        const targetModel =
-          preferredModel && preset.models.indexOf(preferredModel) >= 0
-            ? preferredModel
-            : preset.models[0];
-        modelNameSelect.value = targetModel;
-        modelCustomInput.value = targetModel;
-        modelBaseUrlInput.value = preferredUrl || preset.baseUrl;
-        modelApiKeyField.hidden = !preset.requiresKey;
+      function renderModelFeedbackHtml() {
+        let fb = '';
+        if (modelState.error) {
+          fb += '<div class="model-error-inline">' + escapeHtml(modelState.error) + '</div>';
+        }
+        if (modelState.notice) {
+          fb += '<div class="model-notice-inline">' + escapeHtml(modelState.notice) + '</div>';
+        }
+        return fb;
+      }
+
+      function renderModelPickerList() {
+        if (!modelPickerList) { return; }
+        const activeModel = modelState.config ? modelState.config.model : '';
+        const activeProviderKey = detectPresetKey(modelState.config);
+        const kv = modelState.keyVault || {};
+
+        modelPickerList.innerHTML = MODEL_CATALOG.map(function (item, idx) {
+          const meta = PROVIDER_META[item.vaultId] || PROVIDER_META.gemini;
+          const isActive =
+            Boolean(activeModel) &&
+            item.model === activeModel &&
+            item.vaultId === activeProviderKey;
+          const needsKey = item.vaultId !== 'ollama';
+          const hasSavedKey = !needsKey || Boolean(kv[item.vaultId] && kv[item.vaultId].has_key);
+          const badgeHtml = item.badge
+            ? '<span class="model-tag ' + escapeHtml(item.badgeClass) + '">' + escapeHtml(item.badge) + '</span>'
+            : '';
+          const keyBadgeHtml = needsKey && !hasSavedKey
+            ? '<span class="model-tag need-key">Cần Key</span>'
+            : '';
+          return (
+            '<button type="button" class="model-row' + (isActive ? ' active' : '') + '" data-model-index="' + idx + '"' + (modelState.saving ? ' disabled' : '') + '>' +
+              '<span class="model-row-left">' +
+                '<span class="provider-glyph ' + meta.glyphClass + '">' + meta.glyph + '</span>' +
+                '<span class="model-row-main">' +
+                  '<span class="model-row-title">' + escapeHtml(item.title) + '</span>' +
+                  '<span class="model-row-sub">' + escapeHtml(item.sub) + '</span>' +
+                  badgeHtml +
+                  keyBadgeHtml +
+                '</span>' +
+              '</span>' +
+              '<span class="model-row-right">' + (isActive ? '&#10003;' : '&rsaquo;') + '</span>' +
+            '</button>'
+          );
+        }).join('');
+
+        const savedCount = ['gemini', 'groq', 'openrouter'].filter(function (k) {
+          return Boolean(kv[k] && kv[k].has_key);
+        }).length;
+        if (openKeyVaultLabel) {
+          openKeyVaultLabel.innerHTML = 'Quản lý API Keys <span class="model-row-sub">(' + savedCount + '/3)</span>';
+        }
+        const fbCount = modelState.config && typeof modelState.config.fallback_count === 'number'
+          ? modelState.config.fallback_count
+          : savedCount;
+        if (fallbackStatusDesc) {
+          fallbackStatusDesc.textContent = fbCount > 0
+            ? 'Tự đổi qua ' + fbCount + ' nguồn dự phòng nếu gặp 429'
+            : 'Tự đổi model cùng hãng hoặc Ollama khi gặp 429';
+        }
+        if (fallbackCountBadge) {
+          fallbackCountBadge.textContent = modelState.saving ? 'Đang đổi...' : 'Bật';
+        }
+      }
+
+      function renderModelVaultList() {
+        if (!modelVaultList) { return; }
+        const kv = modelState.keyVault || {};
+        const focusId = modelState.needApiKeyFor || '';
+        const pending = modelState.pendingModel;
+
+        const cardsHtml = ['gemini', 'groq', 'openrouter'].map(function (id) {
+          const meta = PROVIDER_META[id];
+          const info = kv[id] || { has_key: false, preview: '' };
+          const isFocused = focusId === id;
+          const statusTag = info.has_key
+            ? '<span class="model-tag has-key">Đã lưu: ' + escapeHtml(info.preview || '****') + '</span>'
+            : '<span class="model-tag need-key">Chưa có key</span>';
+          const saveLabel = isFocused && pending
+            ? 'Lưu & Bật ' + pending.model.split('/').pop()
+            : 'Lưu Key';
+          return (
+            '<div class="vault-card' + (isFocused ? ' focused' : '') + '" data-vault-provider="' + id + '">' +
+              '<div class="vault-card-head">' +
+                '<span class="vault-card-title"><span class="provider-glyph ' + meta.glyphClass + '">' + meta.glyph + '</span> ' + escapeHtml(meta.label) + '</span>' +
+                statusTag +
+              '</div>' +
+              '<div class="vault-input-row">' +
+                '<input type="password" data-vault-input="' + id + '" placeholder="' + escapeHtml(info.has_key ? 'Dán key mới để thay thế...' : 'Dán API Key (' + meta.placeholder + ')') + '" />' +
+                '<button type="button" class="vault-save-btn" data-vault-save="' + id + '"' + (modelState.saving ? ' disabled' : '') + '>' + escapeHtml(saveLabel) + '</button>' +
+                (info.has_key ? '<button type="button" class="vault-del-btn" data-vault-delete="' + id + '" title="Xóa key đã lưu">Xóa</button>' : '') +
+              '</div>' +
+              '<div class="vault-guide-row">' +
+                '<span>Lưu an toàn trong VS Code SecretStorage</span>' +
+                '<button type="button" class="vault-link-btn" data-guide-url="' + escapeHtml(meta.guideUrl) + '">' + escapeHtml(meta.guideText) + '</button>' +
+              '</div>' +
+            '</div>'
+          );
+        }).join('');
+
+        const customHtml =
+          '<details class="custom-model-details">' +
+            '<summary>Cấu hình nâng cao / Model tùy chỉnh</summary>' +
+            '<div class="custom-model-grid">' +
+              '<select id="customProviderSelect">' +
+                '<option value="openai_compatible">OpenAI-compatible (Cloud / GPU)</option>' +
+                '<option value="ollama">Ollama Local</option>' +
+              '</select>' +
+              '<input id="customBaseUrlInput" type="text" placeholder="Base URL (vd: https://api.groq.com/openai/v1)" value="' + escapeHtml((modelState.config && modelState.config.base_url) || '') + '" />' +
+              '<input id="customModelNameInput" type="text" placeholder="Tên model (vd: gemini-3.5-flash-lite)" value="' + escapeHtml((modelState.config && modelState.config.model) || '') + '" />' +
+              '<input id="customApiKeyInput" type="password" placeholder="API Key (để trống nếu dùng key đã lưu)" />' +
+              '<button type="button" id="customModelSaveBtn" class="vault-save-btn">Lưu &amp; Kích hoạt cấu hình tùy chỉnh</button>' +
+            '</div>' +
+          '</details>';
+
+        modelVaultList.innerHTML = cardsHtml + customHtml;
       }
 
       function renderModelPanel() {
+        renderQuickModelPill();
         modelPanel.hidden = !modelOpen;
-        modelBtn.classList.toggle('active-toggle', modelOpen);
+        if (modelBtn) {
+          modelBtn.classList.toggle('active-toggle', modelOpen);
+        }
         if (modelOpen) {
           docsPanel.hidden = true;
           historyPanel.hidden = true;
@@ -3526,21 +4296,17 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           historyPanel.hidden = docsOpen || !historyOpen;
           chatThread.hidden = docsOpen || historyOpen;
         }
-        if (modelState.config && modelState.config.has_api_key) {
-          modelKeyStatus.textContent = '(Đã lưu: ' + (modelState.config.api_key_preview || '****') + ')';
-        } else {
-          modelKeyStatus.textContent = '(Chưa có key)';
+        if (modelPickerView && modelVaultView) {
+          modelPickerView.hidden = modelSubView !== 'picker';
+          modelVaultView.hidden = modelSubView !== 'vault';
         }
-        modelSaveBtn.disabled = Boolean(modelState.saving);
-        modelSaveBtn.textContent = modelState.saving ? 'Đang lưu & kiểm tra...' : 'Lưu vào .env & Kích hoạt';
-        let fb = '';
-        if (modelState.error) {
-          fb += '<div class="msg error"><div class="msg-body">' + escapeHtml(modelState.error) + '</div></div>';
+        const fbHtml = renderModelFeedbackHtml();
+        if (modelFeedback) { modelFeedback.innerHTML = fbHtml; }
+        if (modelVaultFeedback) { modelVaultFeedback.innerHTML = fbHtml; }
+        renderModelPickerList();
+        if (modelSubView === 'vault') {
+          renderModelVaultList();
         }
-        if (modelState.notice) {
-          fb += '<div class="model-notice">' + escapeHtml(modelState.notice) + '</div>';
-        }
-        modelFeedback.innerHTML = fb;
       }
 
       let docsOpen = false;
@@ -4285,20 +5051,30 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         });
       }
 
+      function toggleModelPicker() {
+        modelOpen = !modelOpen;
+        if (modelOpen) {
+          modelSubView = 'picker';
+          modelState.error = null;
+          modelState.notice = null;
+          docsOpen = false;
+          historyOpen = false;
+          vscode.postMessage({ command: 'getLlmConfig' });
+        }
+        renderModelPanel();
+      }
+
       if (modelBtn) {
-        modelBtn.addEventListener('click', function () {
-          modelOpen = !modelOpen;
-          if (modelOpen) {
-            docsOpen = false;
-            historyOpen = false;
-            populatePresetUi(
-              detectPresetKey(modelState.config),
-              modelState.config ? modelState.config.model : '',
-              modelState.config ? modelState.config.base_url : ''
-            );
-            vscode.postMessage({ command: 'getLlmConfig' });
-          }
-          renderModelPanel();
+        modelBtn.addEventListener('click', toggleModelPicker);
+      }
+
+      if (modelQuickBtn) {
+        modelQuickBtn.addEventListener('click', toggleModelPicker);
+      }
+
+      if (modelRefreshBtn) {
+        modelRefreshBtn.addEventListener('click', function () {
+          vscode.postMessage({ command: 'getLlmConfig' });
         });
       }
 
@@ -4309,59 +5085,134 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
         });
       }
 
-      if (modelPresetSelect) {
-        modelPresetSelect.addEventListener('change', function () {
-          populatePresetUi(modelPresetSelect.value, '', '');
+      if (modelVaultCloseBtn) {
+        modelVaultCloseBtn.addEventListener('click', function () {
+          modelOpen = false;
+          renderModelPanel();
         });
       }
 
-      if (modelNameSelect) {
-        modelNameSelect.addEventListener('change', function () {
-          modelCustomInput.value = modelNameSelect.value;
+      if (openKeyVaultBtn) {
+        openKeyVaultBtn.addEventListener('click', function () {
+          modelSubView = 'vault';
+          modelState.needApiKeyFor = null;
+          modelState.pendingModel = null;
+          renderModelPanel();
         });
       }
 
-      if (modelGuideBox) {
-        modelGuideBox.addEventListener('click', function (e) {
+      if (vaultBackBtn) {
+        vaultBackBtn.addEventListener('click', function () {
+          modelSubView = 'picker';
+          modelState.needApiKeyFor = null;
+          modelState.pendingModel = null;
+          renderModelPanel();
+        });
+      }
+
+      if (modelPickerList) {
+        modelPickerList.addEventListener('click', function (e) {
           const t = e.target;
-          if (t instanceof HTMLElement) {
-            const btn = t.closest('[data-guide-url]');
-            if (btn) {
-              const url = btn.getAttribute('data-guide-url') || '';
-              if (url) {
-                vscode.postMessage({ command: 'openProviderGuideUrl', url: url });
-              }
-            }
-          }
-        });
-      }
-
-      if (modelSaveBtn) {
-        modelSaveBtn.addEventListener('click', function () {
-          const preset = MODEL_PRESETS[modelPresetSelect.value] || MODEL_PRESETS.gemini;
-          const modelName = (modelCustomInput.value || modelNameSelect.value || '').trim();
-          const baseUrl = (modelBaseUrlInput.value || preset.baseUrl).trim();
-          const rawKey = (modelApiKeyInput.value || '').trim();
-          if (!modelName || !baseUrl) {
-            modelState.error = 'Vui lòng nhập đầy đủ Tên mô hình và Base URL.';
-            renderModelPanel();
-            return;
-          }
+          if (!(t instanceof HTMLElement)) { return; }
+          const row = t.closest('[data-model-index]');
+          if (!row) { return; }
+          const idx = Number(row.getAttribute('data-model-index'));
+          const item = MODEL_CATALOG[idx];
+          if (!item || modelState.saving) { return; }
           modelState.error = null;
           modelState.notice = null;
           modelState.saving = true;
           renderModelPanel();
           vscode.postMessage({
-            command: 'saveLlmConfig',
-            config: {
-              provider: preset.provider,
-              base_url: baseUrl,
-              model: modelName,
-              api_key: rawKey.length > 0 ? rawKey : null,
-              allow_remote: false
-            }
+            command: 'selectModel',
+            provider: item.provider,
+            base_url: item.baseUrl,
+            model: item.model,
+            providerVaultId: item.vaultId
           });
-          modelApiKeyInput.value = '';
+        });
+      }
+
+      if (modelVaultList) {
+        modelVaultList.addEventListener('click', function (e) {
+          const t = e.target;
+          if (!(t instanceof HTMLElement)) { return; }
+
+          const guideBtn = t.closest('[data-guide-url]');
+          if (guideBtn) {
+            const url = guideBtn.getAttribute('data-guide-url') || '';
+            if (url) {
+              vscode.postMessage({ command: 'openProviderGuideUrl', url: url });
+            }
+            return;
+          }
+
+          const saveBtn = t.closest('[data-vault-save]');
+          if (saveBtn) {
+            const vaultId = saveBtn.getAttribute('data-vault-save');
+            const input = vaultId ? modelVaultList.querySelector('[data-vault-input="' + vaultId + '"]') : null;
+            const rawKey = input && input instanceof HTMLInputElement ? input.value.trim() : '';
+            if (!vaultId || !rawKey) {
+              modelState.error = 'Vui lòng dán API Key trước khi bấm Lưu.';
+              renderModelPanel();
+              return;
+            }
+            const activateModel =
+              modelState.needApiKeyFor === vaultId && modelState.pendingModel
+                ? modelState.pendingModel
+                : null;
+            modelState.error = null;
+            modelState.notice = null;
+            modelState.saving = true;
+            renderModelPanel();
+            vscode.postMessage({
+              command: 'saveProviderKey',
+              providerVaultId: vaultId,
+              apiKey: rawKey,
+              activateModel: activateModel
+            });
+            return;
+          }
+
+          const delBtn = t.closest('[data-vault-delete]');
+          if (delBtn) {
+            const vaultId = delBtn.getAttribute('data-vault-delete');
+            if (vaultId) {
+              vscode.postMessage({ command: 'deleteProviderKey', providerVaultId: vaultId });
+            }
+            return;
+          }
+
+          const customSaveBtn = t.closest('#customModelSaveBtn');
+          if (customSaveBtn) {
+            const pEl = document.getElementById('customProviderSelect');
+            const urlEl = document.getElementById('customBaseUrlInput');
+            const mEl = document.getElementById('customModelNameInput');
+            const kEl = document.getElementById('customApiKeyInput');
+            const provider = pEl && pEl instanceof HTMLSelectElement ? pEl.value : 'openai_compatible';
+            const baseUrl = urlEl && urlEl instanceof HTMLInputElement ? urlEl.value.trim() : '';
+            const modelName = mEl && mEl instanceof HTMLInputElement ? mEl.value.trim() : '';
+            const rawKey = kEl && kEl instanceof HTMLInputElement ? kEl.value.trim() : '';
+            if (!baseUrl || !modelName) {
+              modelState.error = 'Vui lòng nhập đầy đủ Base URL và Tên model.';
+              renderModelPanel();
+              return;
+            }
+            modelState.error = null;
+            modelState.notice = null;
+            modelState.saving = true;
+            renderModelPanel();
+            vscode.postMessage({
+              command: 'saveLlmConfig',
+              config: {
+                provider: provider,
+                base_url: baseUrl,
+                model: modelName,
+                api_key: rawKey.length > 0 ? rawKey : null,
+                allow_remote: false
+              }
+            });
+          }
         });
       }
 
@@ -4779,13 +5630,21 @@ export class MentorSidebarProvider implements vscode.WebviewViewProvider {
           } else if (msg.type === 'llmConfigUpdate') {
             if (msg.config) {
               modelState.config = msg.config;
-              if (modelOpen) {
-                populatePresetUi(
-                  detectPresetKey(msg.config),
-                  msg.config.model || '',
-                  msg.config.base_url || ''
-                );
+            }
+            if (msg.keyVault) {
+              modelState.keyVault = msg.keyVault;
+            }
+            if (Object.prototype.hasOwnProperty.call(msg, 'needApiKeyFor')) {
+              modelState.needApiKeyFor = msg.needApiKeyFor || null;
+              if (modelState.needApiKeyFor) {
+                modelSubView = 'vault';
               }
+            }
+            if (Object.prototype.hasOwnProperty.call(msg, 'pendingModel')) {
+              modelState.pendingModel = msg.pendingModel || null;
+            }
+            if (msg.config && !modelState.needApiKeyFor && !msg.error && modelSubView === 'vault' && msg.notice && msg.notice.indexOf('Đã chuyển') === 0) {
+              modelSubView = 'picker';
             }
             modelState.saving = Boolean(msg.saving);
             modelState.error = msg.error || null;
